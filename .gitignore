@@ -1,0 +1,7 @@
+/mosaic-thumbd/target/
+*.secret
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

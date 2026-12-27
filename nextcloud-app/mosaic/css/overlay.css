@@ -1,0 +1,442 @@
+/* Scoped overlay styles for Mozaik lightbox & YouTube player used inside Nextcloud Files */
+.mosaic-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 100000 !important;
+    background: rgba(8, 10, 14, 0.97);
+    display: flex;
+    flex-direction: column;
+    color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.mosaic-lightbox[hidden] {
+    display: none;
+}
+
+.mosaic-lb-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    background: rgba(18, 21, 28, 0.96);
+    border-bottom: 1px solid #262b36;
+}
+
+.mosaic-lb-info {
+    min-width: 0;
+    flex: 1 1 200px;
+}
+
+.mosaic-lb-name {
+    font-size: 15px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.mosaic-lb-meta {
+    font-size: 12px;
+    color: #9ba4b5;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.mosaic-lb-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.mosaic-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: #252b36;
+    color: #eef1f5;
+    border: 1px solid #353d4d;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    margin: 0;
+    line-height: 1.2;
+}
+
+.mosaic-btn:hover {
+    background: #313949;
+    color: #fff;
+}
+
+.mosaic-btn-share {
+    background: #1f7a4c;
+    border-color: #289960;
+    color: #fff;
+}
+
+.mosaic-btn-share:hover {
+    background: #239059;
+}
+
+.mosaic-btn-close {
+    font-size: 16px;
+    padding: 6px 12px;
+}
+
+.mosaic-btn-small {
+    padding: 5px 10px;
+    font-size: 12px;
+}
+
+.mosaic-btn-danger {
+    background: #7c2323;
+    border-color: #a13030;
+}
+
+.mosaic-btn-danger:hover {
+    background: #982b2b;
+}
+
+.mosaic-lb-sharebar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: #13221a;
+    border-bottom: 1px solid #204431;
+}
+
+.mosaic-lb-sharebar[hidden] {
+    display: none;
+}
+
+.mosaic-sharebar-label {
+    font-size: 12px;
+    color: #7ee2b0;
+    font-weight: 600;
+}
+
+.mosaic-lb-sharebar input {
+    flex: 1 1 260px;
+    background: #0d1611;
+    color: #e6ffef;
+    border: 1px solid #2a5b41;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 13px;
+    margin: 0;
+}
+
+.mosaic-lb-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px 64px;
+}
+
+.mosaic-lb-content {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.mosaic-lb-content img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 4px;
+    background: #000;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.65);
+}
+
+.mosaic-img-stack {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.mosaic-img-stack img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 4px;
+}
+
+.mosaic-img-low {
+    width: auto;
+    height: auto;
+    filter: blur(8px);
+    transform: scale(1.01);
+    box-shadow: none !important;
+}
+
+.mosaic-img-hi {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    opacity: 0;
+    transition: opacity 0.24s ease;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.65);
+}
+
+.mosaic-img-hi.ready {
+    opacity: 1;
+}
+
+.mosaic-lb-nav {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 48px;
+    height: 76px;
+    border: none;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+    font-size: 40px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    transition: background 0.12s ease;
+    z-index: 2;
+}
+
+.mosaic-lb-nav:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.22);
+}
+
+.mosaic-lb-nav:disabled {
+    opacity: 0.2;
+    cursor: default;
+}
+
+.mosaic-lb-prev { left: 10px; }
+.mosaic-lb-next { right: 10px; }
+
+.mosaic-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 100001 !important;
+    background: #1f7a4c;
+    color: #fff;
+    padding: 10px 18px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.mosaic-toast.error {
+    background: #a12a2a;
+}
+
+.mosaic-toast[hidden] {
+    display: none;
+}
+
+.mosaic-player {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    background: #000;
+    border-radius: 6px;
+    overflow: hidden;
+    user-select: none;
+}
+
+.mosaic-player video {
+    max-width: 100%;
+    max-height: 100%;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+    cursor: pointer;
+}
+
+.mosaic-vspinner {
+    position: absolute;
+    width: 48px;
+    height: 48px;
+    border: 4px solid rgba(255, 255, 255, 0.22);
+    border-top-color: #ff2b2b;
+    border-radius: 50%;
+    animation: mosaic-spin 0.7s linear infinite;
+    pointer-events: none;
+    z-index: 4;
+}
+
+.mosaic-vspinner[hidden] {
+    display: none;
+}
+
+@keyframes mosaic-spin {
+    to { transform: rotate(360deg); }
+}
+
+.mosaic-vctrl {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 26px 14px 10px;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.88));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 5;
+    transition: opacity 0.18s ease;
+}
+
+.mosaic-player.idle .mosaic-vctrl {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.mosaic-player.idle,
+.mosaic-player.idle video {
+    cursor: none;
+}
+
+.mosaic-seek {
+    position: relative;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+}
+
+.mosaic-seek-track {
+    position: relative;
+    width: 100%;
+    height: 5px;
+    background: rgba(255, 255, 255, 0.28);
+    border-radius: 999px;
+    transition: height 0.1s ease;
+}
+
+.mosaic-seek:hover .mosaic-seek-track {
+    height: 7px;
+}
+
+.mosaic-seek-fill {
+    height: 100%;
+    width: 0%;
+    background: #ff2b2b;
+    border-radius: 999px;
+    pointer-events: none;
+}
+
+.mosaic-seek-thumb {
+    position: absolute;
+    top: 50%;
+    left: 0%;
+    transform: translate(-50%, -50%);
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #ff2b2b;
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.6);
+    pointer-events: none;
+}
+
+.mosaic-seek-tip {
+    position: absolute;
+    bottom: 20px;
+    transform: translateX(-50%);
+    background: rgba(15, 17, 22, 0.94);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+    pointer-events: none;
+    white-space: nowrap;
+}
+
+.mosaic-seek-tip[hidden] {
+    display: none;
+}
+
+.mosaic-vrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.mosaic-vleft,
+.mosaic-vright {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.mosaic-vbtn {
+    border: none;
+    background: transparent;
+    color: #fff;
+    font-size: 17px;
+    line-height: 1;
+    padding: 5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    margin: 0;
+}
+
+.mosaic-vbtn:hover {
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.mosaic-vtime {
+    font-size: 12px;
+    color: #e6e9ef;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.mosaic-vol {
+    width: 76px;
+    accent-color: #ff2b2b;
+    cursor: pointer;
+    margin: 0;
+}
+
+.mosaic-qselect {
+    background: rgba(22, 26, 34, 0.95);
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    margin: 0;
+    height: 28px;
+}

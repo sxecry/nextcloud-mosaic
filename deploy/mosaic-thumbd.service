@@ -1,0 +1,16 @@
+[Unit]
+Description=Nextcloud Mosaic Rust Media & Thumbnail Daemon
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+SupplementaryGroups=render video
+ExecStart=/usr/local/bin/mosaic-thumbd --bind 127.0.0.1:47799 --root /var/www/nextcloud/data --secret-file /etc/mosaic-thumbd.secret --cache-mb 400 --threads 8
+Restart=always
+RestartSec=2
+MemoryMax=640M
+
+[Install]
+WantedBy=multi-user.target

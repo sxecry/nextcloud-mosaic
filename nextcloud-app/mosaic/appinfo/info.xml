@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+    <id>mosaic</id>
+    <name>Mozaik</name>
+    <summary>Fast, zero-config mosaic photo and video gallery powered by a Rust daemon</summary>
+    <description><![CDATA[Fast, zero-config mosaic photo and video gallery for Nextcloud with a companion Rust daemon (mosaic-thumbd), YouTube-style Intel VA-API video streaming, smooth 2560px cross-fade image viewer, privacy blur/hide mode, and standalone public share pages.]]></description>
+    <version>1.0.0</version>
+    <licence>mit</licence>
+    <author>Nextcloud Mosaic Contributors</author>
+    <namespace>Mosaic</namespace>
+    <category>multimedia</category>
+    <dependencies>
+        <php min-version="8.3"/>
+        <nextcloud min-version="34" max-version="35"/>
+    </dependencies>
+    <navigations>
+        <navigation>
+            <name>Mozaik</name>
+            <route>mosaic.Page.index</route>
+        </navigation>
+    </navigations>
+</info>

@@ -1,0 +1,551 @@
+(function () {
+    'use strict';
+
+    const root = document.getElementById('mosaic-public-root');
+    if (!root) return;
+
+    const IS_HU = String(root.dataset.lang || document.documentElement.lang || navigator.language || 'en')
+        .toLowerCase()
+        .startsWith('hu');
+    const LOCALE = IS_HU ? 'hu-HU' : 'en-US';
+    const T = IS_HU ? {
+        play: 'Lejátszás',
+        playPause: 'Lejátszás / Szünet (Space)',
+        mute: 'Némítás (M)',
+        quality: 'Felbontás',
+        fullscreen: 'Teljes képernyő (F)',
+        original: 'Eredeti',
+        vaapiSwitched: 'Hardveres VA-API streamre váltva',
+    } : {
+        play: 'Play',
+        playPause: 'Play / Pause (Space)',
+        mute: 'Mute (M)',
+        quality: 'Quality',
+        fullscreen: 'Fullscreen (F)',
+        original: 'Original',
+        vaapiSwitched: 'Switched to hardware VA-API stream',
+    };
+
+    const item = {
+        name: root.dataset.name || '',
+        mime: root.dataset.mime || '',
+        size: parseInt(root.dataset.size || '0', 10) || 0,
+        mtime: parseInt(root.dataset.mtime || '0', 10) || 0,
+        isVideo: root.dataset.isVideo === '1',
+        thumbUrl: root.dataset.thumbUrl || '',
+        viewUrl: root.dataset.viewUrl || '',
+        rawUrl: root.dataset.rawUrl || '',
+        downloadUrl: root.dataset.downloadUrl || '',
+        videoStreamUrl: root.dataset.videoStreamUrl || '',
+        videoInfoUrl: root.dataset.videoInfoUrl || '',
+    };
+
+    const metaEl = document.getElementById('mosaic-pub-meta');
+    const stage = document.getElementById('mosaic-pub-stage');
+    const toastEl = document.getElementById('mosaic-toast');
+
+    const VOL_KEY = 'mosaic_video_volume';
+    const MUTE_KEY = 'mosaic_video_muted';
+    let toastTimer = null;
+
+    function showToast(msg, isError) {
+        if (!toastEl) return;
+        toastEl.textContent = msg;
+        toastEl.classList.toggle('error', Boolean(isError));
+        toastEl.hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+            toastEl.hidden = true;
+        }, 2600);
+    }
+
+    function formatDate(ts) {
+        if (!ts) return '';
+        try {
+            return new Date(ts * 1000).toLocaleString(LOCALE, {
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+            });
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function formatSize(bytes) {
+        if (!bytes) return '';
+        if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function formatDuration(sec) {
+        if (!isFinite(sec) || sec < 0) return '0:00';
+        const total = Math.floor(sec);
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        const ss = s < 10 ? `0${s}` : String(s);
+        if (h > 0) {
+            const mm = m < 10 ? `0${m}` : String(m);
+            return `${h}:${mm}:${ss}`;
+        }
+        return `${m}:${ss}`;
+    }
+
+    function resolutionBadge(w, h) {
+        const s = Math.min(w || 0, h || 0);
+        if (s >= 2160) return '4K';
+        if (s >= 1440) return '1440p';
+        if (s >= 1080) return '1080p';
+        if (s >= 720) return '720p';
+        if (s >= 480) return '480p';
+        return s > 0 ? `${s}p` : '';
+    }
+
+    if (metaEl) {
+        const parts = [];
+        const dt = formatDate(item.mtime);
+        if (dt) parts.push(dt);
+        const sz = formatSize(item.size);
+        if (sz) parts.push(sz);
+        metaEl.textContent = parts.join(' • ');
+    }
+
+    if (!stage) return;
+
+    if (!item.isVideo) {
+        const displayUrl = item.viewUrl || item.rawUrl;
+        const stack = document.createElement('div');
+        stack.className = 'mosaic-img-stack';
+
+        let low = null;
+        if (item.thumbUrl) {
+            low = document.createElement('img');
+            low.className = 'mosaic-img-low';
+            low.alt = '';
+            low.src = item.thumbUrl;
+            stack.appendChild(low);
+        }
+
+        const hi = document.createElement('img');
+        hi.className = 'mosaic-pub-img mosaic-img-hi';
+        hi.alt = item.name;
+        stack.appendChild(hi);
+        stage.appendChild(stack);
+
+        const reveal = () => {
+            hi.classList.add('ready');
+            if (low) {
+                setTimeout(() => {
+                    if (low && low.parentNode) low.parentNode.removeChild(low);
+                }, 260);
+            }
+        };
+
+        hi.src = displayUrl;
+        if (hi.complete && hi.naturalWidth > 0) {
+            hi.classList.add('ready');
+            if (low && low.parentNode) low.parentNode.removeChild(low);
+        } else if (typeof hi.decode === 'function') {
+            hi.decode().then(reveal).catch(() => {
+                hi.addEventListener('load', reveal, { once: true });
+            });
+        } else {
+            hi.addEventListener('load', reveal, { once: true });
+        }
+
+        let zoomed = false;
+        hi.addEventListener('click', () => {
+            zoomed = !zoomed;
+            hi.classList.toggle('zoomed', zoomed);
+            if (zoomed && item.rawUrl && hi.src !== item.rawUrl) {
+                hi.src = item.rawUrl;
+            }
+        });
+        return;
+    }
+
+    // YouTube-style video player
+    const wrap = document.createElement('div');
+    wrap.className = 'mosaic-player';
+
+    const video = document.createElement('video');
+    video.playsInline = true;
+    video.preload = 'none';
+    if (item.thumbUrl) {
+        video.poster = item.thumbUrl;
+    }
+
+    const spinner = document.createElement('div');
+    spinner.className = 'mosaic-vspinner';
+    spinner.hidden = true;
+
+    const bigPlay = document.createElement('button');
+    bigPlay.type = 'button';
+    bigPlay.className = 'mosaic-big-play';
+    bigPlay.textContent = '▶';
+    bigPlay.setAttribute('aria-label', T.play);
+    bigPlay.title = T.play;
+
+    const ctrl = document.createElement('div');
+    ctrl.className = 'mosaic-vctrl';
+
+    const seek = document.createElement('div');
+    seek.className = 'mosaic-seek';
+    const seekTrack = document.createElement('div');
+    seekTrack.className = 'mosaic-seek-track';
+    const seekFill = document.createElement('div');
+    seekFill.className = 'mosaic-seek-fill';
+    const seekThumb = document.createElement('div');
+    seekThumb.className = 'mosaic-seek-thumb';
+    const seekTip = document.createElement('div');
+    seekTip.className = 'mosaic-seek-tip';
+    seekTip.hidden = true;
+    seekTrack.appendChild(seekFill);
+    seekTrack.appendChild(seekThumb);
+    seek.appendChild(seekTrack);
+    seek.appendChild(seekTip);
+
+    const row = document.createElement('div');
+    row.className = 'mosaic-vrow';
+    const left = document.createElement('div');
+    left.className = 'mosaic-vleft';
+    const right = document.createElement('div');
+    right.className = 'mosaic-vright';
+
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className = 'mosaic-vbtn';
+    playBtn.textContent = '▶';
+    playBtn.title = T.playPause;
+
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'mosaic-vbtn';
+    muteBtn.title = T.mute;
+
+    const volSlider = document.createElement('input');
+    volSlider.type = 'range';
+    volSlider.className = 'mosaic-vol';
+    volSlider.min = '0';
+    volSlider.max = '1';
+    volSlider.step = '0.05';
+
+    try {
+        const savedVol = parseFloat(localStorage.getItem(VOL_KEY));
+        if (isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) video.volume = savedVol;
+        video.muted = localStorage.getItem(MUTE_KEY) === '1';
+    } catch (_) {}
+    volSlider.value = String(video.volume);
+    const updateVolUI = () => {
+        muteBtn.textContent = (video.muted || video.volume === 0) ? '🔇' : '🔊';
+    };
+    updateVolUI();
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'mosaic-vtime';
+    timeEl.textContent = '0:00 / 0:00';
+
+    const qSelect = document.createElement('select');
+    qSelect.className = 'mosaic-qselect';
+    qSelect.title = T.quality;
+
+    const fsBtn = document.createElement('button');
+    fsBtn.type = 'button';
+    fsBtn.className = 'mosaic-vbtn';
+    fsBtn.textContent = '⛶';
+    fsBtn.title = T.fullscreen;
+
+    left.appendChild(playBtn);
+    left.appendChild(muteBtn);
+    left.appendChild(volSlider);
+    left.appendChild(timeEl);
+    right.appendChild(qSelect);
+    right.appendChild(fsBtn);
+    row.appendChild(left);
+    row.appendChild(right);
+    ctrl.appendChild(seek);
+    ctrl.appendChild(row);
+    wrap.appendChild(video);
+    wrap.appendChild(spinner);
+    wrap.appendChild(bigPlay);
+    wrap.appendChild(ctrl);
+    stage.appendChild(wrap);
+
+    const pState = {
+        duration: 0,
+        seekOffset: 0,
+        currentQ: '480',
+        defaultQ: '480',
+        nativeMode: false,
+        fallbackTried: false,
+        started: false,
+    };
+
+    let idleTimer = null;
+    let ctrlHovered = false;
+    const scheduleIdleHide = () => {
+        clearTimeout(idleTimer);
+        if (!video.paused && !ctrlHovered && document.activeElement !== qSelect) {
+            idleTimer = setTimeout(() => {
+                if (!video.paused && !ctrlHovered && document.activeElement !== qSelect) {
+                    wrap.classList.add('idle');
+                }
+            }, 2000);
+        }
+    };
+    const wakeControls = () => {
+        wrap.classList.remove('idle');
+        scheduleIdleHide();
+    };
+    ['mousemove', 'pointermove', 'mousedown', 'touchstart'].forEach((ev) => {
+        wrap.addEventListener(ev, wakeControls, { passive: true });
+    });
+    ctrl.addEventListener('mouseenter', () => {
+        ctrlHovered = true;
+        clearTimeout(idleTimer);
+        wrap.classList.remove('idle');
+    });
+    ctrl.addEventListener('mouseleave', () => {
+        ctrlHovered = false;
+        scheduleIdleHide();
+    });
+    qSelect.addEventListener('focus', () => {
+        clearTimeout(idleTimer);
+        wrap.classList.remove('idle');
+    });
+    qSelect.addEventListener('blur', scheduleIdleHide);
+
+    const currentTimeTotal = () => {
+        const base = pState.nativeMode ? 0 : pState.seekOffset;
+        return Math.max(0, Math.min(pState.duration || Infinity, base + (video.currentTime || 0)));
+    };
+
+    const updateTimeUI = () => {
+        const cur = currentTimeTotal();
+        const dur = pState.duration || video.duration || 0;
+        if (isFinite(dur) && dur > 0) {
+            const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
+            seekFill.style.width = `${pct}%`;
+            seekThumb.style.left = `${pct}%`;
+            timeEl.textContent = `${formatDuration(cur)} / ${formatDuration(dur)}`;
+        } else {
+            timeEl.textContent = formatDuration(cur);
+        }
+    };
+
+    const streamUrlFor = (q, ss) => {
+        const sec = Math.max(0, ss || 0).toFixed(2);
+        return `${item.videoStreamUrl}?ss=${sec}&q=${encodeURIComponent(q === 'orig' ? 'orig' : String(q))}`;
+    };
+
+    const fallbackToVaapiOrig = (ss) => {
+        if (pState.fallbackTried || !item.videoStreamUrl) return;
+        pState.fallbackTried = true;
+        pState.nativeMode = false;
+        pState.seekOffset = Math.max(0, ss || 0);
+        spinner.hidden = false;
+        video.src = streamUrlFor('orig', pState.seekOffset);
+        video.load();
+        video.play().catch(() => {});
+        showToast(T.vaapiSwitched);
+    };
+
+    const startStream = (q, ss) => {
+        pState.started = true;
+        pState.currentQ = String(q);
+        pState.fallbackTried = false;
+        bigPlay.hidden = true;
+        spinner.hidden = false;
+
+        if (q === 'orig') {
+            pState.nativeMode = true;
+            pState.seekOffset = 0;
+            video.addEventListener('loadedmetadata', () => {
+                if (!pState.nativeMode) return;
+                if (video.videoWidth === 0) {
+                    fallbackToVaapiOrig(ss);
+                    return;
+                }
+                if (!pState.duration && isFinite(video.duration)) pState.duration = video.duration;
+                if (ss > 0.2) {
+                    try { video.currentTime = ss; } catch (_) {}
+                }
+                updateTimeUI();
+            }, { once: true });
+            video.src = item.rawUrl;
+        } else {
+            pState.nativeMode = false;
+            pState.seekOffset = Math.max(0, ss || 0);
+            video.src = streamUrlFor(q, pState.seekOffset);
+        }
+        video.load();
+        video.play().catch(() => {});
+        updateTimeUI();
+    };
+
+    const seekTo = (targetSec) => {
+        const dur = pState.duration || video.duration || 0;
+        const clamped = Math.max(0, dur > 0 ? Math.min(dur - 0.1, targetSec) : targetSec);
+        if (!pState.started) {
+            startStream(qSelect.value || pState.defaultQ, clamped);
+            return;
+        }
+        if (pState.nativeMode) {
+            try { video.currentTime = clamped; } catch (_) {}
+            updateTimeUI();
+        } else {
+            pState.seekOffset = clamped;
+            spinner.hidden = false;
+            video.src = streamUrlFor(pState.currentQ, clamped);
+            video.load();
+            video.play().catch(() => {});
+            updateTimeUI();
+        }
+    };
+
+    const togglePlay = () => {
+        if (!pState.started) {
+            startStream(qSelect.value || pState.defaultQ, 0);
+            return;
+        }
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+    };
+    const toggleMute = () => {
+        video.muted = !video.muted;
+        try { localStorage.setItem(MUTE_KEY, video.muted ? '1' : '0'); } catch (_) {}
+        updateVolUI();
+    };
+    const toggleFs = () => {
+        if (document.fullscreenElement === wrap) document.exitFullscreen().catch(() => {});
+        else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
+    };
+
+    video.addEventListener('play', () => {
+        playBtn.textContent = '⏸';
+        bigPlay.hidden = true;
+        scheduleIdleHide();
+    });
+    video.addEventListener('pause', () => {
+        playBtn.textContent = '▶';
+        if (!video.seeking) bigPlay.hidden = false;
+        clearTimeout(idleTimer);
+        wrap.classList.remove('idle');
+    });
+    video.addEventListener('playing', () => {
+        spinner.hidden = true;
+        bigPlay.hidden = true;
+        scheduleIdleHide();
+    });
+    video.addEventListener('canplay', () => { spinner.hidden = true; });
+    video.addEventListener('waiting', () => { spinner.hidden = false; });
+    video.addEventListener('timeupdate', updateTimeUI);
+    video.addEventListener('error', () => {
+        if (pState.nativeMode) fallbackToVaapiOrig(currentTimeTotal());
+        else spinner.hidden = true;
+    });
+    video.addEventListener('click', togglePlay);
+    video.addEventListener('dblclick', toggleFs);
+    bigPlay.addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePlay();
+    });
+    playBtn.addEventListener('click', togglePlay);
+    muteBtn.addEventListener('click', toggleMute);
+    volSlider.addEventListener('input', () => {
+        video.volume = parseFloat(volSlider.value);
+        if (video.volume > 0 && video.muted) video.muted = false;
+        try {
+            localStorage.setItem(VOL_KEY, String(video.volume));
+            localStorage.setItem(MUTE_KEY, video.muted ? '1' : '0');
+        } catch (_) {}
+        updateVolUI();
+    });
+    fsBtn.addEventListener('click', toggleFs);
+
+    const secFromPointer = (clientX) => {
+        const rect = seek.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+        const dur = pState.duration || video.duration || 0;
+        return { ratio, sec: ratio * dur };
+    };
+    seek.addEventListener('mousemove', (e) => {
+        const { ratio, sec } = secFromPointer(e.clientX);
+        if ((pState.duration || video.duration || 0) > 0) {
+            seekTip.hidden = false;
+            seekTip.style.left = `${ratio * 100}%`;
+            seekTip.textContent = formatDuration(sec);
+        }
+    });
+    seek.addEventListener('mouseleave', () => { seekTip.hidden = true; });
+    seek.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const { sec } = secFromPointer(e.clientX);
+        if ((pState.duration || video.duration || 0) > 0) seekTo(sec);
+    });
+    qSelect.addEventListener('change', () => {
+        startStream(qSelect.value, currentTimeTotal());
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
+            e.preventDefault();
+            togglePlay();
+        } else if (e.key === 'j' || e.key === 'J') {
+            seekTo(currentTimeTotal() - 5);
+        } else if (e.key === 'l' || e.key === 'L') {
+            seekTo(currentTimeTotal() + 5);
+        } else if (e.key === 'm' || e.key === 'M') {
+            toggleMute();
+        } else if (e.key === 'f' || e.key === 'F') {
+            toggleFs();
+        }
+    });
+
+    const populateQualities = (info) => {
+        qSelect.innerHTML = '';
+        const qs = Array.isArray(info && info.qualities) ? info.qualities : [];
+        qs.forEach((q) => {
+            const opt = document.createElement('option');
+            opt.value = String(q);
+            opt.textContent = `${q}p`;
+            qSelect.appendChild(opt);
+        });
+        const origOpt = document.createElement('option');
+        origOpt.value = 'orig';
+        const badge = info ? resolutionBadge(info.width, info.height) : '';
+        origOpt.textContent = badge ? `${T.original} (${badge})` : T.original;
+        qSelect.appendChild(origOpt);
+    };
+
+    if (item.videoInfoUrl && item.videoStreamUrl) {
+        fetch(item.videoInfoUrl)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((info) => {
+                if (info) {
+                    pState.duration = info.duration || 0;
+                    populateQualities(info);
+                    const defQ = info.defaultQuality || '480';
+                    pState.defaultQ = defQ;
+                    qSelect.value = defQ;
+                    updateTimeUI();
+                } else {
+                    populateQualities(null);
+                    pState.defaultQ = 'orig';
+                    qSelect.value = 'orig';
+                }
+            })
+            .catch(() => {
+                populateQualities(null);
+                pState.defaultQ = 'orig';
+                qSelect.value = 'orig';
+            });
+    } else {
+        populateQualities(null);
+        pState.defaultQ = 'orig';
+        qSelect.value = 'orig';
+    }
+})();

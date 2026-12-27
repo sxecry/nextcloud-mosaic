@@ -9,8 +9,10 @@ use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
+use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\DataDisplayResponse;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\AppFramework\Http\RedirectResponse;
 use OCP\AppFramework\Http\Response;
 use OCP\Constants;
 use OCP\DB\QueryBuilder\IQueryBuilder;
@@ -523,7 +525,7 @@ final class ApiController extends Controller
 
     #[NoAdminRequired]
     #[NoCSRFRequired]
-    public function folder(int $fileid = 0, string $path = ''): JSONResponse
+    public function folder(int $fileid = 0, string $path = '', string $sort = 'mtime', string $dir = 'desc'): JSONResponse
     {
         $uid = $this->getUid();
         if ($uid === null) {
@@ -582,8 +584,20 @@ final class ApiController extends Controller
                     $qb->expr()->neq('m.mimetype', $qb->createNamedParameter('image/svg+xml')),
                 ),
                 $qb->expr()->like('m.mimetype', $qb->createNamedParameter('video/%')),
-            ))
-            ->orderBy('fc.name', 'ASC');
+            ));
+        $sqlDir = strtolower($dir) === 'asc' ? 'ASC' : 'DESC';
+        switch (strtolower($sort)) {
+            case 'name':
+                $qb->orderBy('fc.name', $sqlDir);
+                break;
+            case 'size':
+                $qb->orderBy('fc.size', $sqlDir)->addOrderBy('fc.name', $sqlDir);
+                break;
+            case 'mtime':
+            default:
+                $qb->orderBy('fc.mtime', $sqlDir)->addOrderBy('fc.name', $sqlDir);
+                break;
+        }
         $res = $qb->executeQuery();
         $rows = $res->fetchAll();
         $res->closeCursor();
@@ -592,15 +606,13 @@ final class ApiController extends Controller
             return new JSONResponse(['error' => 'No media files'], Http::STATUS_NOT_FOUND);
         }
 
-        // Fetch existing public link shares
+        // Fetch existing public link shares (without IN list to avoid QueryBuilder 1000-item Oracle limit)
         $sharesById = [];
-        $itemSources = array_map(static fn (array $r): string => (string) $r['fileid'], $rows);
         $sQb = $this->db->getQueryBuilder();
         $sQb->select('item_source', 'token')
             ->from('share')
             ->where($sQb->expr()->eq('share_type', $sQb->createNamedParameter(IShare::TYPE_LINK, IQueryBuilder::PARAM_INT)))
-            ->andWhere($sQb->expr()->eq('uid_owner', $sQb->createNamedParameter($uid)))
-            ->andWhere($sQb->expr()->in('item_source', $sQb->createNamedParameter($itemSources, IQueryBuilder::PARAM_STR_ARRAY)));
+            ->andWhere($sQb->expr()->eq('uid_owner', $sQb->createNamedParameter($uid)));
         $sRes = $sQb->executeQuery();
         while (($sRow = $sRes->fetch()) !== false) {
             $token = (string) ($sRow['token'] ?? '');
@@ -655,6 +667,101 @@ final class ApiController extends Controller
             'apiBase' => $apiBase,
             'davBase' => $davBase,
         ]);
+    }
+
+    #[PublicPage]
+    #[NoCSRFRequired]
+    public function preview(int $fileId = 0, int $fileid = 0, int $x = 250, int $y = 250): Response
+    {
+        $id = $fileId > 0 ? $fileId : $fileid;
+        $fallback = static function (): RedirectResponse {
+            $rawQs = (string) ($_SERVER['QUERY_STRING'] ?? '');
+            parse_str($rawQs, $params);
+            $params['mosaic_fb'] = '1';
+            $url = '/core/preview?' . http_build_query($params);
+            return new RedirectResponse($url, Http::STATUS_TEMPORARY_REDIRECT);
+        };
+
+        $uid = $this->getUid();
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+        if ($uid === null || $id <= 0) {
+            return $fallback();
+        }
+        $storageId = $this->getStorageNumericId($uid);
+        if ($storageId === null) {
+            return $fallback();
+        }
+
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('fc.path', 'fc.size', 'fc.mtime', 'm.mimetype')
+            ->from('filecache', 'fc')
+            ->innerJoin('fc', 'mimetypes', 'm', $qb->expr()->eq('fc.mimetype', 'm.id'))
+            ->where($qb->expr()->eq('fc.storage', $qb->createNamedParameter($storageId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->eq('fc.fileid', $qb->createNamedParameter($id, IQueryBuilder::PARAM_INT)))
+            ->setMaxResults(1);
+        $res = $qb->executeQuery();
+        $row = $res->fetch();
+        $res->closeCursor();
+
+        if ($row === false || (int) $row['size'] <= 0) {
+            return $fallback();
+        }
+
+        $mime = (string) $row['mimetype'];
+        $isImage = str_starts_with($mime, 'image/') && $mime !== 'image/svg+xml';
+        $isVideo = str_starts_with($mime, 'video/');
+        if (!$isImage && !$isVideo) {
+            return $fallback();
+        }
+
+        $rowPath = (string) $row['path'];
+        $mtime = (int) $row['mtime'];
+        $thumbdBase = $this->getThumbdBaseUrl();
+        $maxDim = max($x, $y);
+        $internalUrl = '';
+
+        if ($isImage && $mime !== 'image/gif' && $maxDim > 512) {
+            $signed = $this->buildSignedViewUrl($id, $mtime, $uid, $rowPath, $mime);
+            if ($signed !== null && str_starts_with($signed, '/mosaic-img/')) {
+                $targetW = min(2560, max(512, $maxDim));
+                $internalUrl = $thumbdBase . '/i/' . substr($signed, strlen('/mosaic-img/'));
+                $internalUrl = str_replace('?w=2560', '?w=' . $targetW, $internalUrl);
+            }
+        } else {
+            $signed = $this->buildSignedThumbUrl($id, $mtime, $uid, $rowPath, $mime);
+            if ($signed !== null && str_starts_with($signed, '/mosaic-thumb/')) {
+                $internalUrl = $thumbdBase . '/t/' . substr($signed, strlen('/mosaic-thumb/'));
+            }
+        }
+
+        if ($internalUrl === '') {
+            return $fallback();
+        }
+
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'timeout' => 15,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $bytes = @file_get_contents($internalUrl, false, $ctx);
+        $statusOk = false;
+        if (isset($http_response_header) && is_array($http_response_header) && isset($http_response_header[0])) {
+            $statusOk = str_contains($http_response_header[0], ' 200 ');
+        }
+        if (!$statusOk || !is_string($bytes) || strlen($bytes) <= 100) {
+            return $fallback();
+        }
+
+        $resp = new DataDisplayResponse($bytes, Http::STATUS_OK, [
+            'Content-Type' => 'image/jpeg',
+            'X-Mosaic-Preview' => '1',
+        ]);
+        $resp->cacheFor(86400);
+        return $resp;
     }
 
     #[NoAdminRequired]

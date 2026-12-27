@@ -798,6 +798,23 @@
         });
     }
 
+    let lastClickInRec = false;
+    document.addEventListener('pointerdown', (e) => {
+        const el = e.target && e.target.closest ? e.target : null;
+        lastClickInRec = Boolean(el && el.closest('.recommendations, .files-recommendations, .recommendation, [class*="recommendation"]'));
+    }, true);
+
+    function detectFilesTableSort() {
+        const th = document.querySelector('th[aria-sort="ascending"], th[aria-sort="descending"]');
+        if (!th) return null;
+        const dir = th.getAttribute('aria-sort') === 'ascending' ? 'asc' : 'desc';
+        const key = `${th.id || ''} ${th.className || ''} ${th.getAttribute('data-cy-files-list-column') || ''} ${th.textContent || ''}`;
+        if (/size|méret/i.test(key)) return { sort: 'size', dir };
+        if (/mtime|modif|módosít/i.test(key)) return { sort: 'mtime', dir };
+        if (/name|név/i.test(key)) return { sort: 'name', dir };
+        return null;
+    }
+
     function hookViewer() {
         const viewer = window.OCA && window.OCA.Viewer;
         if (!viewer || typeof viewer.open !== 'function') return false;
@@ -813,34 +830,66 @@
             const attrs = fi.attributes || {};
             const fileid = parseInt(fi.fileid || fi.id || attrs.fileid || '0', 10) || 0;
             const path = String((opts && opts.path) || fi.filename || fi.path || '');
+            const targetBase = path.split('/').pop().toLowerCase();
 
             const qs = new URLSearchParams();
             if (fileid > 0) qs.set('fileid', String(fileid));
             if (path) qs.set('path', path);
 
-            // Capture Nextcloud Files' active sort order (from opts.list or rendered table rows)
+            const list = Array.isArray(opts && opts.list) ? opts.list : [];
+            const domRows = document.querySelectorAll('tr[data-cy-files-list-row-fileid], tr[data-id]');
+            let inFileTable = false;
+            domRows.forEach((row) => {
+                const fid = parseInt(row.getAttribute('data-cy-files-list-row-fileid') || row.getAttribute('data-id') || '0', 10) || 0;
+                const rawName = row.getAttribute('data-cy-files-list-row-name') || row.getAttribute('data-file') || '';
+                const base = String(rawName).split('/').pop().toLowerCase();
+                if ((fileid > 0 && fid === fileid) || (targetBase && base === targetBase)) {
+                    inFileTable = true;
+                }
+            });
+
+            const fromRecommendations = lastClickInRec || (!inFileTable && list.length <= 1);
             const orderById = new Map();
             const orderByName = new Map();
-            const list = Array.isArray(opts && opts.list) ? opts.list : [];
-            if (list.length > 0) {
-                list.forEach((f, idx) => {
-                    if (!f || typeof f !== 'object') return;
-                    const fa = f.attributes || {};
-                    const fid = parseInt(f.fileid || f.id || fa.fileid || '0', 10) || 0;
-                    if (fid > 0 && !orderById.has(fid)) orderById.set(fid, idx);
-                    const rawName = String(f.basename || f.name || f.filename || f.path || '');
-                    const base = rawName.split('/').pop().toLowerCase();
-                    if (base && !orderByName.has(base)) orderByName.set(base, idx);
-                });
+
+            if (fromRecommendations) {
+                // Recommendations strip: newest first so Right arrow goes toward older items
+                qs.set('sort', 'mtime');
+                qs.set('dir', 'desc');
+                if (list.length > 1) {
+                    list.forEach((f, idx) => {
+                        if (!f || typeof f !== 'object') return;
+                        const fa = f.attributes || {};
+                        const fid = parseInt(f.fileid || f.id || fa.fileid || '0', 10) || 0;
+                        if (fid > 0 && !orderById.has(fid)) orderById.set(fid, idx);
+                        const rawName = String(f.basename || f.name || f.filename || f.path || '');
+                        const base = rawName.split('/').pop().toLowerCase();
+                        if (base && !orderByName.has(base)) orderByName.set(base, idx);
+                    });
+                }
             } else {
-                const domRows = document.querySelectorAll('tr[data-cy-files-list-row-fileid], tr[data-id]');
-                domRows.forEach((row, idx) => {
-                    const fid = parseInt(row.getAttribute('data-cy-files-list-row-fileid') || row.getAttribute('data-id') || '0', 10) || 0;
-                    if (fid > 0 && !orderById.has(fid)) orderById.set(fid, idx);
-                    const rawName = row.getAttribute('data-cy-files-list-row-name') || row.getAttribute('data-file') || '';
-                    const base = String(rawName).split('/').pop().toLowerCase();
-                    if (base && !orderByName.has(base)) orderByName.set(base, idx);
-                });
+                const tableSort = detectFilesTableSort();
+                qs.set('sort', tableSort ? tableSort.sort : 'mtime');
+                qs.set('dir', tableSort ? tableSort.dir : 'desc');
+                if (list.length > 1) {
+                    list.forEach((f, idx) => {
+                        if (!f || typeof f !== 'object') return;
+                        const fa = f.attributes || {};
+                        const fid = parseInt(f.fileid || f.id || fa.fileid || '0', 10) || 0;
+                        if (fid > 0 && !orderById.has(fid)) orderById.set(fid, idx);
+                        const rawName = String(f.basename || f.name || f.filename || f.path || '');
+                        const base = rawName.split('/').pop().toLowerCase();
+                        if (base && !orderByName.has(base)) orderByName.set(base, idx);
+                    });
+                } else {
+                    domRows.forEach((row, idx) => {
+                        const fid = parseInt(row.getAttribute('data-cy-files-list-row-fileid') || row.getAttribute('data-id') || '0', 10) || 0;
+                        if (fid > 0 && !orderById.has(fid)) orderById.set(fid, idx);
+                        const rawName = row.getAttribute('data-cy-files-list-row-name') || row.getAttribute('data-file') || '';
+                        const base = String(rawName).split('/').pop().toLowerCase();
+                        if (base && !orderByName.has(base)) orderByName.set(base, idx);
+                    });
+                }
             }
 
             fetch(`/apps/mosaic/api/folder?${qs.toString()}`, { credentials: 'same-origin' })
@@ -855,16 +904,24 @@
                     const targetId = (targetItem && targetItem.id) || fileid;
 
                     if (orderById.size > 0 || orderByName.size > 0) {
-                        const rankOf = (it, origIdx) => {
-                            if (orderById.has(it.id)) return orderById.get(it.id);
+                        let matchedCount = 0;
+                        const ranked = items.map((it, idx) => {
+                            if (orderById.has(it.id)) {
+                                matchedCount += 1;
+                                return { it, rank: orderById.get(it.id) };
+                            }
                             const base = String(it.name || '').toLowerCase();
-                            if (base && orderByName.has(base)) return orderByName.get(base);
-                            return 1000000 + origIdx;
-                        };
-                        items
-                            .map((it, idx) => ({ it, rank: rankOf(it, idx) }))
-                            .sort((a, b) => a.rank - b.rank)
-                            .forEach((entry, idx) => { items[idx] = entry.it; });
+                            if (base && orderByName.has(base)) {
+                                matchedCount += 1;
+                                return { it, rank: orderByName.get(base) };
+                            }
+                            return { it, rank: 1000000 + idx };
+                        });
+                        if (matchedCount >= 2) {
+                            ranked
+                                .sort((a, b) => a.rank - b.rank)
+                                .forEach((entry, idx) => { items[idx] = entry.it; });
+                        }
                     }
 
                     const newStart = items.findIndex((it) => it.id === targetId);

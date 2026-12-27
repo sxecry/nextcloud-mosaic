@@ -7,6 +7,7 @@ return [
         ['name' => 'Page#index', 'url' => '/', 'verb' => 'GET'],
         ['name' => 'Api#list', 'url' => '/api/list', 'verb' => 'GET'],
         ['name' => 'Api#folder', 'url' => '/api/folder', 'verb' => 'GET'],
+        ['name' => 'Api#preview', 'url' => '/api/preview', 'verb' => 'GET'],
         ['name' => 'Api#thumbs', 'url' => '/api/thumbs', 'verb' => 'GET'],
         ['name' => 'Api#view', 'url' => '/api/view/{fileid}', 'verb' => 'GET'],
         ['name' => 'Api#createShare', 'url' => '/api/share/{fileid}', 'verb' => 'POST'],

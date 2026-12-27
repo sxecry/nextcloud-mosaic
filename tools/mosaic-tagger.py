@@ -8,6 +8,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -21,7 +22,7 @@ PROMPT_HU = (
     "- colors: 1-3 legdominánsabb alapszín magyarul (pl. kék, zöld, fehér, fekete, szürke, barna, sárga, narancs, piros, rózsaszín, lila, arany).\n"
     "- tags: 8-14 különálló, rövid, kisbetűs magyar címke: konkrét tárgyak, állatok, személyek, helyszín típusa, évszak/napszak/időjárás ÉS bővebb/absztrakt kategóriák, hangulat, stílus (pl. természet, nyaralás, ünnep, nyugodt, vidám, nosztalgikus, színes, sötét, fényes, téli, nyári, városi, otthonos, portré, tájkép, éjszakai). Ne fűzz össze több címkét vesszővel egy stringbe, ne ismételj!\n"
     "- description: 1-2 rövid, pontos magyar mondat arról, mi látható a képen és milyen a hangulata/fényei.\n"
-    "- ocr: minden olvasható szöveg a képről szó szerint (ha nincs szöveg, üres string).\n"
+    "- ocr: minden olvasható szöveg a képről szó szerint, legfeljebb 500 karakterig, ismétlés nélkül (ha nincs szöveg, üres string).\n"
     "Ne találj ki városnevet vagy nem létező szöveget."
 )
 
@@ -31,7 +32,7 @@ PROMPT_EN = (
     "- colors: 1-3 dominant base colors (e.g. blue, green, white, black, gray, brown, yellow, orange, red, pink, purple, gold).\n"
     "- tags: 8-14 distinct, short, lowercase English tags covering concrete objects, animals, people, place type, season/time/weather AND broader/abstract themes, mood, style (e.g. nature, vacation, holiday, calm, cheerful, nostalgic, colorful, dark, bright, winter, summer, urban, cozy, portrait, landscape, night). Never join multiple tags with commas in one string and never repeat.\n"
     "- description: 1-2 short, accurate English sentences describing what is visible and the mood/lighting.\n"
-    "- ocr: all readable text verbatim from the image (empty string if none).\n"
+    "- ocr: all readable text verbatim from the image, max 500 chars, no repetition (empty string if none).\n"
     "Do not invent city names or nonexistent text."
 )
 
@@ -137,21 +138,78 @@ def fmt_eta(seconds: float) -> str:
     return f"{sec}s"
 
 
+def salvage_truncated_json(raw_text: str) -> dict | None:
+    """Recover fields when model output is truncated mid-JSON (usually inside ocr)."""
+    if not raw_text or not raw_text.lstrip().startswith("{"):
+        return None
+    cat_m = re.search(r'"category"\s*:\s*"(photo|screenshot|document)"', raw_text)
+    desc_m = re.search(r'"description"\s*:\s*"((?:\\.|[^"\\])*)"', raw_text)
+    colors_m = re.search(r'"colors"\s*:\s*(\[[^\]]*\])', raw_text, re.DOTALL)
+    tags_m = re.search(r'"tags"\s*:\s*(\[[^\]]*\])', raw_text, re.DOTALL)
+    if not (tags_m or desc_m):
+        return None
+    try:
+        tags = json.loads(tags_m.group(1)) if tags_m else []
+    except Exception:
+        tags = re.findall(r'"([^"]+)"', tags_m.group(1)) if tags_m else []
+    try:
+        colors = json.loads(colors_m.group(1)) if colors_m else []
+    except Exception:
+        colors = re.findall(r'"([^"]+)"', colors_m.group(1)) if colors_m else []
+    desc = ""
+    if desc_m:
+        try:
+            desc = json.loads('"' + desc_m.group(1) + '"')
+        except Exception:
+            desc = desc_m.group(1)
+    ocr = ""
+    ocr_m = re.search(r'"ocr"\s*:\s*"((?:\\.|[^"\\])*)', raw_text, re.DOTALL)
+    if ocr_m:
+        frag = ocr_m.group(1)[:500]
+        if "\\" in frag[-2:]:
+            frag = frag.rsplit("\\", 1)[0]
+        ocr = frag.replace("\\n", "\n").replace('\\"', '"').strip()
+        if " " in ocr:
+            ocr = ocr.rsplit(" ", 1)[0].strip()
+    return {
+        "category": cat_m.group(1) if cat_m else "photo",
+        "colors": colors if isinstance(colors, list) else [],
+        "tags": tags if isinstance(tags, list) else [],
+        "description": desc,
+        "ocr": ocr,
+    }
+
+
 def analyze_image(ollama_url: str, model: str, prompt: str, img_bytes: bytes) -> dict:
     b64 = base64.b64encode(img_bytes).decode("ascii")
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt, "images": [b64]}],
-        "format": SCHEMA,
-        "stream": False,
-        "options": {"temperature": 0.1, "num_ctx": 4096},
-    }
-    raw = http_json(f"{ollama_url}/api/chat", method="POST", body=payload, timeout=120)
-    content = (raw.get("message") or {}).get("content", "")
-    parsed = json.loads(content)
-    if not isinstance(parsed, dict):
-        raise ValueError("Non-object JSON from model")
-    return parsed
+    attempts = [
+        {"temperature": 0.1, "num_ctx": 4096, "num_predict": 1024, "repeat_penalty": 1.15},
+        {"temperature": 0.25, "num_ctx": 4096, "num_predict": 1024, "repeat_penalty": 1.2},
+    ]
+    last_content = ""
+    last_err: Exception | None = None
+    for opts in attempts:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+            "format": SCHEMA,
+            "stream": False,
+            "options": opts,
+        }
+        raw = http_json(f"{ollama_url}/api/chat", method="POST", body=payload, timeout=120)
+        last_content = (raw.get("message") or {}).get("content", "")
+        try:
+            parsed = json.loads(last_content)
+            if isinstance(parsed, dict):
+                return parsed
+            last_err = ValueError("Non-object JSON from model")
+        except json.JSONDecodeError as exc:
+            last_err = exc
+
+    salvaged = salvage_truncated_json(last_content)
+    if salvaged is not None:
+        return salvaged
+    raise last_err if last_err is not None else ValueError("Invalid JSON from model")
 
 
 def flush_results(nc_url: str, token: str, model: str, pending_save: list[dict], sync_system_tags: bool) -> int:

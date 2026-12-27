@@ -657,6 +657,18 @@
                 }
             };
 
+            const fallbackUrl = getMediaUrl(item);
+            let fallbackUsed = false;
+            hi.addEventListener('error', () => {
+                if (state.lbIndex !== currentIndex || d.lb.hidden) return;
+                if (!fallbackUsed && fallbackUrl && viewUrl !== fallbackUrl) {
+                    fallbackUsed = true;
+                    hi.addEventListener('load', reveal, { once: true });
+                    hi.src = fallbackUrl;
+                } else {
+                    reveal();
+                }
+            });
             hi.src = viewUrl;
             if (hi.complete && hi.naturalWidth > 0) {
                 hi.classList.add('ready');
@@ -670,15 +682,26 @@
             }
         }
 
-        d.prev.disabled = state.lbIndex <= 0;
-        d.next.disabled = state.lbIndex >= state.items.length - 1;
-        preloadNeighbor(state.lbIndex + 1);
-        preloadNeighbor(state.lbIndex - 1);
+        d.prev.disabled = findVisibleIndex(state.lbIndex, -1) < 0;
+        d.next.disabled = findVisibleIndex(state.lbIndex, 1) < 0;
+        const nextVis = findVisibleIndex(state.lbIndex, 1);
+        const prevVis = findVisibleIndex(state.lbIndex, -1);
+        if (nextVis >= 0) preloadNeighbor(nextVis);
+        if (prevVis >= 0) preloadNeighbor(prevVis);
+    }
+
+    function findVisibleIndex(fromIndex, delta) {
+        let i = fromIndex + delta;
+        while (i >= 0 && i < state.items.length) {
+            if (!state.items[i] || !state.items[i].hidden) return i;
+            i += delta;
+        }
+        return -1;
     }
 
     function stepLightbox(delta) {
-        const next = state.lbIndex + delta;
-        if (next < 0 || next >= state.items.length) return;
+        const next = findVisibleIndex(state.lbIndex, delta);
+        if (next < 0) return;
         state.lbIndex = next;
         renderLightbox();
     }

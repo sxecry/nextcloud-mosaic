@@ -1168,6 +1168,17 @@
                 }
             };
 
+            let fallbackUsed = false;
+            hi.addEventListener('error', () => {
+                if (state.lbIndex !== currentIndex || lb.hidden) return;
+                if (!fallbackUsed && mediaUrl && hi.src !== mediaUrl && viewUrl !== mediaUrl) {
+                    fallbackUsed = true;
+                    hi.addEventListener('load', reveal, { once: true });
+                    hi.src = mediaUrl;
+                } else {
+                    reveal();
+                }
+            });
             hi.src = viewUrl;
             if (hi.complete && hi.naturalWidth > 0) {
                 hi.classList.add('ready');

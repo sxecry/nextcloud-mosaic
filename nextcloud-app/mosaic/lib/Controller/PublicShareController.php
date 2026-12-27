@@ -144,7 +144,7 @@ final class PublicShareController extends Controller
             'm' => (int) $info['mtime'],
             'p' => $info['owner'] . '/' . $info['fcPath'],
             't' => (string) $info['mime'],
-            'e' => time() + 21600,
+            'e' => time() + 86400,
         ], JSON_UNESCAPED_SLASHES);
         if (!is_string($payload)) {
             return null;
@@ -220,7 +220,8 @@ final class PublicShareController extends Controller
 
         $thumbUrl = $this->buildSignedPath('/mosaic-thumb/', $info) ?? '';
         $ogImage = $thumbUrl !== '' ? $absBase . $thumbUrl : '';
-        $viewUrl = (!$isVideo && $mime !== 'image/gif') ? (($this->buildSignedPath('/mosaic-img/', $info) ?? '') !== '' ? $this->buildSignedPath('/mosaic-img/', $info) . '?w=2560' : '') : '';
+        $signedImg = (!$isVideo && $mime !== 'image/gif') ? ($this->buildSignedPath('/mosaic-img/', $info) ?? '') : '';
+        $viewUrl = $signedImg !== '' ? $signedImg . '?w=2560' : '';
         $videoStreamUrl = $isVideo ? ($this->buildSignedPath('/mosaic-video/', $info) ?? '') : '';
         $videoInfoUrl = $isVideo ? ($this->buildSignedPath('/mosaic-video-info/', $info) ?? '') : '';
         $rawUrl = '/apps/mosaic/s/' . rawurlencode($token) . '/raw';
@@ -346,7 +347,10 @@ final class PublicShareController extends Controller
 
         $length = $fileSize > 0 ? ($end - $start + 1) : 0;
         $safeName = str_replace(['"', "\r", "\n"], '', $name);
-        $disposition = ($download === 1 ? 'attachment' : 'inline')
+        $isSafeInline = (str_starts_with($mime, 'image/') && $mime !== 'image/svg+xml')
+            || str_starts_with($mime, 'video/');
+        $forceDownload = ($download === 1) || !$isSafeInline;
+        $disposition = ($forceDownload ? 'attachment' : 'inline')
             . '; filename="' . $safeName . '"; filename*=UTF-8\'\'' . rawurlencode($name);
 
         $headers = [
@@ -355,6 +359,8 @@ final class PublicShareController extends Controller
             'Accept-Ranges' => 'bytes',
             'Content-Disposition' => $disposition,
             'Cache-Control' => 'private, max-age=3600',
+            'Content-Security-Policy' => "default-src 'none'; sandbox",
+            'X-Content-Type-Options' => 'nosniff',
         ];
         if ($status === 206) {
             $headers['Content-Range'] = "bytes {$start}-{$end}/{$fileSize}";

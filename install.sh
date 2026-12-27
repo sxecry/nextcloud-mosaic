@@ -82,6 +82,8 @@ if [[ -n "$VIPS_BIN" ]]; then
     EXEC_START="$EXEC_START --vips-bin $VIPS_BIN"
 fi
 
+MEMORY_MAX=$((CACHE_MB + 256))
+
 cat > /etc/systemd/system/mosaic-thumbd.service <<EOF
 [Unit]
 Description=Nextcloud Mosaic Rust Media & Thumbnail Daemon
@@ -95,7 +97,7 @@ SupplementaryGroups=render video
 ExecStart=$EXEC_START
 Restart=always
 RestartSec=2
-MemoryMax=640M
+MemoryMax=${MEMORY_MAX}M
 
 [Install]
 WantedBy=multi-user.target
@@ -109,6 +111,13 @@ cp -r "$SCRIPT_DIR/nextcloud-app/mosaic" "$NEXTCLOUD_DIR/apps/mosaic"
 chown -R "$WEB_USER:$WEB_GROUP" "$NEXTCLOUD_DIR/apps/mosaic"
 
 sudo -u "$WEB_USER" "$PHP_BIN" "$NEXTCLOUD_DIR/occ" app:enable mosaic
+
+if [[ "$BIND_ADDR" != "127.0.0.1:47799" ]]; then
+    sudo -u "$WEB_USER" "$PHP_BIN" "$NEXTCLOUD_DIR/occ" config:system:set mosaic.thumbd_url --value="http://$BIND_ADDR"
+fi
+if [[ "$SECRET_FILE" != "/etc/mosaic-thumbd.secret" ]]; then
+    sudo -u "$WEB_USER" "$PHP_BIN" "$NEXTCLOUD_DIR/occ" config:system:set mosaic.secret_file --value="$SECRET_FILE"
+fi
 
 echo ""
 echo "Installed! Add the reverse-proxy snippet from deploy/apache-vhost.conf"

@@ -33,8 +33,6 @@ final class ApiController extends Controller
     private const VIEW_MAX_SIZE = 2048;
     private const VIEW_QUALITY = 88;
     private const MAX_BATCH_THUMBS = 80;
-    private const THUMBD_URL = 'http://127.0.0.1:47799/batch';
-    private const THUMBD_PREWARM_URL = 'http://127.0.0.1:47799/prewarm';
     private const THUMBD_SECRET_FILE = '/etc/mosaic-thumbd.secret';
     private const LOOKAHEAD_COUNT = 48;
     private const CONVERT_MIMES = ['image/heic', 'image/heif', 'image/tiff'];
@@ -68,7 +66,7 @@ final class ApiController extends Controller
             'm' => $mtime,
             'p' => $uid . '/' . $fcPath,
             't' => $mime,
-            'e' => time() + 21600,
+            'e' => time() + 86400,
         ], JSON_UNESCAPED_SLASHES);
         if (!is_string($payload)) {
             return null;
@@ -718,49 +716,29 @@ final class ApiController extends Controller
 
         $rowPath = (string) $row['path'];
         $mtime = (int) $row['mtime'];
-        $thumbdBase = $this->getThumbdBaseUrl();
         $maxDim = max($x, $y);
-        $internalUrl = '';
+        $signedUrl = '';
 
         if ($isImage && $mime !== 'image/gif' && $maxDim > 512) {
             $signed = $this->buildSignedViewUrl($id, $mtime, $uid, $rowPath, $mime);
             if ($signed !== null && str_starts_with($signed, '/mosaic-img/')) {
                 $targetW = min(2560, max(512, $maxDim));
-                $internalUrl = $thumbdBase . '/i/' . substr($signed, strlen('/mosaic-img/'));
-                $internalUrl = str_replace('?w=2560', '?w=' . $targetW, $internalUrl);
+                $signedUrl = str_replace('?w=2560', '?w=' . $targetW, $signed);
             }
         } else {
             $signed = $this->buildSignedThumbUrl($id, $mtime, $uid, $rowPath, $mime);
             if ($signed !== null && str_starts_with($signed, '/mosaic-thumb/')) {
-                $internalUrl = $thumbdBase . '/t/' . substr($signed, strlen('/mosaic-thumb/'));
+                $signedUrl = $signed;
             }
         }
 
-        if ($internalUrl === '') {
+        if ($signedUrl === '') {
             return $fallback();
         }
 
-        $ctx = stream_context_create([
-            'http' => [
-                'method' => 'GET',
-                'timeout' => 15,
-                'ignore_errors' => true,
-            ],
-        ]);
-        $bytes = @file_get_contents($internalUrl, false, $ctx);
-        $statusOk = false;
-        if (isset($http_response_header) && is_array($http_response_header) && isset($http_response_header[0])) {
-            $statusOk = str_contains($http_response_header[0], ' 200 ');
-        }
-        if (!$statusOk || !is_string($bytes) || strlen($bytes) <= 100) {
-            return $fallback();
-        }
-
-        $resp = new DataDisplayResponse($bytes, Http::STATUS_OK, [
-            'Content-Type' => 'image/jpeg',
-            'X-Mosaic-Preview' => '1',
-        ]);
-        $resp->cacheFor(86400);
+        $resp = new RedirectResponse($signedUrl, Http::STATUS_TEMPORARY_REDIRECT);
+        $resp->addHeader('X-Mosaic-Preview', '1');
+        $resp->cacheFor(3600);
         return $resp;
     }
 

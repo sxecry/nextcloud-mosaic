@@ -144,6 +144,16 @@
             }
         };
 
+        let fallbackUsed = false;
+        hi.addEventListener('error', () => {
+            if (!fallbackUsed && item.rawUrl && displayUrl !== item.rawUrl) {
+                fallbackUsed = true;
+                hi.addEventListener('load', reveal, { once: true });
+                hi.src = item.rawUrl;
+            } else {
+                reveal();
+            }
+        });
         hi.src = displayUrl;
         if (hi.complete && hi.naturalWidth > 0) {
             hi.classList.add('ready');

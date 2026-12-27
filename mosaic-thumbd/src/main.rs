@@ -141,6 +141,15 @@ impl VideoSemaphore {
         *active += 1;
         VideoPermit { sem: self }
     }
+
+    fn acquire_owned(self: &Arc<Self>) -> OwnedVideoPermit {
+        let mut active = self.state.lock().unwrap();
+        while *active >= self.max {
+            active = self.cvar.wait(active).unwrap();
+        }
+        *active += 1;
+        OwnedVideoPermit { sem: self.clone() }
+    }
 }
 
 struct VideoPermit<'a> {
@@ -148,6 +157,18 @@ struct VideoPermit<'a> {
 }
 
 impl Drop for VideoPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.sem.state.lock().unwrap();
+        *active = active.saturating_sub(1);
+        self.sem.cvar.notify_one();
+    }
+}
+
+struct OwnedVideoPermit {
+    sem: Arc<VideoSemaphore>,
+}
+
+impl Drop for OwnedVideoPermit {
     fn drop(&mut self) {
         let mut active = self.sem.state.lock().unwrap();
         *active = active.saturating_sub(1);
@@ -500,6 +521,7 @@ struct StreamingChildReader {
     prefix: Cursor<Vec<u8>>,
     stdout: ChildStdout,
     child: Child,
+    _permit: Option<OwnedVideoPermit>,
 }
 
 impl Read for StreamingChildReader {
@@ -544,6 +566,7 @@ fn try_spawn_ffmpeg(ffmpeg: &str, args: Vec<String>) -> Option<StreamingChildRea
         prefix: Cursor::new(probe),
         stdout,
         child,
+        _permit: None,
     })
 }
 
@@ -989,6 +1012,7 @@ fn main() {
     let vinfo_cache = Arc::new(VideoInfoCache::new());
     let flight = Arc::new(Singleflight::new());
     let video_sem = Arc::new(VideoSemaphore::new(3));
+    let stream_sem = Arc::new(VideoSemaphore::new(6));
     let server = Arc::new(Server::http(&cfg.bind).unwrap_or_else(|e| {
         eprintln!("Failed to bind {}: {}", cfg.bind, e);
         std::process::exit(1);
@@ -1019,6 +1043,7 @@ fn main() {
         let vinfo_cache = vinfo_cache.clone();
         let flight = flight.clone();
         let video_sem = video_sem.clone();
+        let stream_sem = stream_sem.clone();
         let canon_root = canon_root.clone();
         let secret = secret.clone();
         let vaapi_device = vaapi_device.clone();
@@ -1152,26 +1177,36 @@ fn main() {
                         }
                     };
                     let key = (payload.i, payload.m);
-                    let info = vinfo_cache.get(key).or_else(|| {
-                        let vi = probe_video_info(&ffprobe, &canon)?;
-                        vinfo_cache.insert(key, vi.clone());
-                        Some(vi)
-                    });
                     let start_sec = parse_query_ss(&raw_url);
                     let req_q = parse_query_quality(&raw_url);
-                    match spawn_video_stream(&ffmpeg, &vaapi_device, &canon, start_sec, req_q, info.as_ref()) {
-                        Some(reader) => {
-                            let headers = vec![
-                                Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
-                                Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
-                            ];
-                            let resp = Response::new(StatusCode(200), headers, reader, None, None);
-                            let _ = req.respond(resp);
+                    let stream_sem_t = stream_sem.clone();
+                    let vinfo_cache_t = vinfo_cache.clone();
+                    let ffprobe_t = ffprobe.clone();
+                    let ffmpeg_t = ffmpeg.clone();
+                    let vaapi_t = vaapi_device.clone();
+                    thread::spawn(move || {
+                        let permit = stream_sem_t.acquire_owned();
+                        let info = vinfo_cache_t.get(key).or_else(|| {
+                            let vi = probe_video_info(&ffprobe_t, &canon)?;
+                            vinfo_cache_t.insert(key, vi.clone());
+                            Some(vi)
+                        });
+                        match spawn_video_stream(&ffmpeg_t, &vaapi_t, &canon, start_sec, req_q, info.as_ref()) {
+                            Some(mut reader) => {
+                                reader._permit = Some(permit);
+                                let headers = vec![
+                                    Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                                    Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
+                                ];
+                                let resp = Response::new(StatusCode(200), headers, reader, None, None);
+                                let _ = req.respond(resp);
+                            }
+                            None => {
+                                drop(permit);
+                                let _ = req.respond(json_response(500, r#"{"error":"transcode failed"}"#.to_string()));
+                            }
                         }
-                        None => {
-                            let _ = req.respond(json_response(500, r#"{"error":"transcode failed"}"#.to_string()));
-                        }
-                    }
+                    });
                     continue;
                 }
 

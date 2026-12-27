@@ -1,26 +1,34 @@
 mod cache;
 mod exif_thumb;
 mod hmac_sig;
+mod imaging;
+mod jobs;
 
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
-use cache::{RamCache, Singleflight};
-use fast_image_resize::images::Image as FirImage;
-use fast_image_resize::{IntoImageView, Resizer};
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageReader};
-use rayon::prelude::*;
+use cache::RamCache;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use imaging::{run_capture, Imaging};
+use jobs::{Budget, Bytes, Lane, Priority, Scheduler, Waiter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+const ACCEPTORS: usize = 8;
+const VIDEO_THUMB_WORKERS: usize = 3;
+const MAX_STREAMS: usize = 6;
+const MAX_PROBES: usize = 4;
 
 struct Config {
     bind: String,
@@ -31,6 +39,7 @@ struct Config {
     ffmpeg: String,
     ffprobe: String,
     cache_mb: usize,
+    decode_mb: usize,
     threads: usize,
     thumb_size: u32,
     quality: u8,
@@ -47,6 +56,7 @@ impl Default for Config {
             ffmpeg: "/usr/bin/ffmpeg".to_string(),
             ffprobe: "/usr/bin/ffprobe".to_string(),
             cache_mb: 400,
+            decode_mb: 512,
             threads: 8,
             thumb_size: 280,
             quality: 66,
@@ -94,6 +104,12 @@ fn parse_args() -> Config {
                 }
                 i += 2;
             }
+            "--decode-mb" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    cfg.decode_mb = v.max(64);
+                }
+                i += 2;
+            }
             "--threads" if i + 1 < args.len() => {
                 if let Ok(v) = args[i + 1].parse::<usize>() {
                     cfg.threads = v.max(1);
@@ -118,61 +134,39 @@ fn parse_args() -> Config {
     cfg
 }
 
-struct VideoSemaphore {
-    state: Mutex<usize>,
+struct Semaphore {
+    active: Mutex<usize>,
     cvar: Condvar,
     max: usize,
 }
 
-impl VideoSemaphore {
-    fn new(max: usize) -> Self {
-        Self {
-            state: Mutex::new(0),
+struct Permit(Arc<Semaphore>);
+
+impl Semaphore {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
             cvar: Condvar::new(),
             max,
-        }
+        })
     }
 
-    fn acquire(&self) -> VideoPermit<'_> {
-        let mut active = self.state.lock().unwrap();
+    fn acquire(self: &Arc<Self>, timeout: Duration) -> Option<Permit> {
+        let deadline = Instant::now() + timeout;
+        let mut active = self.active.lock().unwrap();
         while *active >= self.max {
-            active = self.cvar.wait(active).unwrap();
+            let left = deadline.checked_duration_since(Instant::now())?;
+            active = self.cvar.wait_timeout(active, left).unwrap().0;
         }
         *active += 1;
-        VideoPermit { sem: self }
-    }
-
-    fn acquire_owned(self: &Arc<Self>) -> OwnedVideoPermit {
-        let mut active = self.state.lock().unwrap();
-        while *active >= self.max {
-            active = self.cvar.wait(active).unwrap();
-        }
-        *active += 1;
-        OwnedVideoPermit { sem: self.clone() }
+        Some(Permit(self.clone()))
     }
 }
 
-struct VideoPermit<'a> {
-    sem: &'a VideoSemaphore,
-}
-
-impl Drop for VideoPermit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
-        let mut active = self.sem.state.lock().unwrap();
-        *active = active.saturating_sub(1);
-        self.sem.cvar.notify_one();
-    }
-}
-
-struct OwnedVideoPermit {
-    sem: Arc<VideoSemaphore>,
-}
-
-impl Drop for OwnedVideoPermit {
-    fn drop(&mut self) {
-        let mut active = self.sem.state.lock().unwrap();
-        *active = active.saturating_sub(1);
-        self.sem.cvar.notify_one();
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.cvar.notify_one();
     }
 }
 
@@ -195,7 +189,12 @@ struct BatchItem {
 struct SignedPayload {
     i: u64,
     m: i64,
+    /// Path relative to the data root
+    #[serde(default)]
     p: String,
+    /// Same, encrypted: public share pages must not reveal the owner and the folder structure
+    #[serde(default)]
+    x: String,
     t: String,
     e: u64,
 }
@@ -215,313 +214,21 @@ struct HealthResponse {
     hmac_enabled: bool,
 }
 
-fn apply_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
-    match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate270().fliph(),
-        8 => img.rotate270(),
-        _ => img,
-    }
-}
-
-fn encode_jpeg(img: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
-    let rgb = img.to_rgb8();
-    let mut out = Vec::with_capacity(14 * 1024);
-    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
-    encoder.encode_image(&rgb).ok()?;
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-fn resize_and_encode(img: DynamicImage, max_dim: u32, quality: u8) -> Option<Vec<u8>> {
-    let src_w = img.width();
-    let src_h = img.height();
-    if src_w == 0 || src_h == 0 {
-        return None;
-    }
-    let (dst_w, dst_h) = if src_w <= max_dim && src_h <= max_dim {
-        (src_w, src_h)
-    } else if src_w >= src_h {
-        let h = ((src_h as u64 * max_dim as u64) / src_w as u64).max(1) as u32;
-        (max_dim, h)
-    } else {
-        let w = ((src_w as u64 * max_dim as u64) / src_h as u64).max(1) as u32;
-        (w, max_dim)
-    };
-
-    if dst_w == src_w && dst_h == src_h {
-        return encode_jpeg(&img, quality);
-    }
-
-    let pixel_type = match img.pixel_type() {
-        Some(pt) => pt,
-        None => return encode_jpeg(&img.thumbnail(max_dim, max_dim), quality),
-    };
-    let mut dst_image = FirImage::new(dst_w, dst_h, pixel_type);
-    let mut resizer = Resizer::new();
-    if resizer.resize(&img, &mut dst_image, None).is_err() {
-        return encode_jpeg(&img.thumbnail(max_dim, max_dim), quality);
-    }
-
-    let dyn_dst = match pixel_type {
-        fast_image_resize::PixelType::U8 => {
-            image::GrayImage::from_raw(dst_w, dst_h, dst_image.into_vec()).map(DynamicImage::ImageLuma8)
-        }
-        fast_image_resize::PixelType::U8x2 => {
-            image::GrayAlphaImage::from_raw(dst_w, dst_h, dst_image.into_vec()).map(DynamicImage::ImageLumaA8)
-        }
-        fast_image_resize::PixelType::U8x3 => {
-            image::RgbImage::from_raw(dst_w, dst_h, dst_image.into_vec()).map(DynamicImage::ImageRgb8)
-        }
-        fast_image_resize::PixelType::U8x4 => {
-            image::RgbaImage::from_raw(dst_w, dst_h, dst_image.into_vec()).map(DynamicImage::ImageRgba8)
-        }
-        _ => Some(img.thumbnail(max_dim, max_dim)),
-    }?;
-
-    encode_jpeg(&dyn_dst, quality)
-}
-
-fn run_ffmpeg_thumb(ffmpeg: &str, path: &Path, vf: &str, seek: &str, keyframe_only: bool) -> Option<Vec<u8>> {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-probesize",
-        "500000",
-        "-analyzeduration",
-        "500000",
-        "-skip_loop_filter",
-        "all",
-    ]);
-    if keyframe_only {
-        cmd.args(["-skip_frame", "nokey"]);
-    }
-    cmd.args(["-flags2", "fast", "-ss", seek, "-i"])
-        .arg(path)
-        .args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-threads",
-            "1",
-            "-frames:v",
-            "1",
-            "-sws_flags",
-            "fast_bilinear",
-            "-vf",
-            vf,
-            "-q:v",
-            "6",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let output = cmd.output().ok()?;
-    if output.status.success() && output.stdout.len() > 100 {
-        Some(output.stdout)
-    } else {
-        None
-    }
-}
-
-fn generate_video_thumb(ffmpeg: &str, path: &Path, max_dim: u32, sem: &VideoSemaphore) -> Option<Vec<u8>> {
-    let _permit = sem.acquire();
-    let vf = format!("scale={max_dim}:-2:force_original_aspect_ratio=decrease");
-    // Fast keyframe-only decode first
-    if let Some(b) = run_ffmpeg_thumb(ffmpeg, path, &vf, "00:00:01", true) {
-        return Some(b);
-    }
-    if let Some(b) = run_ffmpeg_thumb(ffmpeg, path, &vf, "00:00:00", true) {
-        return Some(b);
-    }
-    // Fallback without skip_frame nokey for unusual streams
-    run_ffmpeg_thumb(ffmpeg, path, &vf, "00:00:00", false)
-}
-
-fn generate_via_vips(vips_bin: Option<&Path>, path: &Path, max_dim: u32, quality: u8) -> Option<Vec<u8>> {
-    let vips = vips_bin?;
-    if !vips.is_file() {
-        return None;
-    }
-    let req = serde_json::json!({
-        "cmd": "thumbnail",
-        "input": path.to_str()?,
-        "output": "out.jpg",
-        "stdout": true,
-        "width": max_dim,
-        "height": max_dim,
-        "crop": "none",
-        "quality": quality,
-    });
-    let mut child = Command::new(vips)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(req.to_string().as_bytes());
-    }
-    let output = child.wait_with_output().ok()?;
-    if output.status.success() && output.stdout.len() > 100 {
-        Some(output.stdout)
-    } else {
-        None
-    }
-}
-
-fn generate_heic_thumb(vips_bin: Option<&Path>, path: &Path, max_dim: u32, quality: u8) -> Option<Vec<u8>> {
-    generate_via_vips(vips_bin, path, max_dim, quality)
-}
-
-fn get_or_generate_view_jpeg(
-    id: u64,
-    mtime: i64,
-    path: &Path,
-    mime: &str,
-    max_dim: u32,
-    canon_root: &Path,
-    vips_bin: Option<&Path>,
-    cache: &RamCache,
-    flight: &Singleflight,
-) -> Option<Arc<Vec<u8>>> {
-    let clamped_dim = if max_dim <= 1024 { 1024u32 } else { 2560u32 };
-    let quality = if clamped_dim <= 1024 { 76u8 } else { 82u8 };
-    let key = (id, mtime, clamped_dim);
-    if let Some(hit) = cache.get(key) {
-        return Some(hit);
-    }
-
-    flight.run(key, || {
-        if let Some(hit) = cache.get(key) {
-            return Some(hit);
-        }
-        let canon = fs::canonicalize(path).ok()?;
-        if !canon.starts_with(canon_root) || !canon.is_file() {
-            return None;
-        }
-
-        // Optional libvips JSON-stdin path (handles HEIC/UHDR/EXIF/ICC), pure-Rust fallback otherwise
-        let jpeg_bytes = if let Some(b) = generate_via_vips(vips_bin, &canon, clamped_dim, quality) {
-            b
-        } else {
-            let exif = if mime == "image/jpeg" {
-                exif_thumb::read_exif_info(&canon, 160)
-            } else {
-                exif_thumb::ExifInfo {
-                    orientation: 1,
-                    thumbnail: None,
-                }
-            };
-            let reader = ImageReader::open(&canon).ok()?.with_guessed_format().ok()?;
-            let dec = reader.decode().ok()?;
-            let oriented = apply_orientation(dec, exif.orientation);
-            resize_and_encode(oriented, clamped_dim, quality)?
-        };
-
-        let arc = Arc::new(jpeg_bytes);
-        cache.insert(key, arc.clone());
-        Some(arc)
-    })
-}
-
-fn parse_query_w(raw_url: &str) -> u32 {
-    if let Some(q) = raw_url.split('?').nth(1) {
-        for pair in q.split('&') {
-            if let Some(val) = pair.strip_prefix("w=") {
-                if let Ok(v) = val.parse::<u32>() {
-                    return v;
-                }
-            }
-        }
-    }
-    2560
-}
-
-fn get_or_generate_jpeg(
-    id: u64,
-    mtime: i64,
-    path: &Path,
-    mime: &str,
-    canon_root: &Path,
-    ffmpeg: &str,
-    vips_bin: Option<&Path>,
-    cache: &RamCache,
-    flight: &Singleflight,
-    video_sem: &VideoSemaphore,
-    thumb_size: u32,
-    quality: u8,
-) -> Option<Arc<Vec<u8>>> {
-    let key = (id, mtime, 0);
-    if let Some(hit) = cache.get(key) {
-        return Some(hit);
-    }
-
-    flight.run(key, || {
-        if let Some(hit) = cache.get(key) {
-            return Some(hit);
-        }
-
-        let canon = fs::canonicalize(path).ok()?;
-        if !canon.starts_with(canon_root) || !canon.is_file() {
-            return None;
-        }
-
-        let jpeg_bytes = if mime.starts_with("video/") {
-            generate_video_thumb(ffmpeg, &canon, thumb_size, video_sem)?
-        } else if mime == "image/heic" || mime == "image/heif" {
-            generate_heic_thumb(vips_bin, &canon, thumb_size, quality)?
-        } else if mime == "image/jpeg" {
-            let exif = exif_thumb::read_exif_info(&canon, 160);
-            if let Some(thumb) = exif.thumbnail {
-                if exif.orientation == 1 {
-                    thumb
-                } else if let Ok(dec) =
-                    image::load_from_memory_with_format(&thumb, image::ImageFormat::Jpeg)
-                {
-                    let rotated = apply_orientation(dec, exif.orientation);
-                    encode_jpeg(&rotated, 74).unwrap_or(thumb)
-                } else {
-                    thumb
-                }
-            } else {
-                let reader = ImageReader::open(&canon).ok()?.with_guessed_format().ok()?;
-                let dec = reader.decode().ok()?;
-                let oriented = apply_orientation(dec, exif.orientation);
-                resize_and_encode(oriented, thumb_size, quality)?
-            }
-        } else {
-            let reader = ImageReader::open(&canon).ok()?.with_guessed_format().ok()?;
-            let dec = reader.decode().ok()?;
-            resize_and_encode(dec, thumb_size, quality)?
-        };
-
-        let arc = Arc::new(jpeg_bytes);
-        cache.insert(key, arc.clone());
-        Some(arc)
-    })
+fn query_param<'a>(raw_url: &'a str, name: &str) -> Option<&'a str> {
+    raw_url
+        .split_once('?')?
+        .1
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
 }
 
 struct StreamingChildReader {
     prefix: Cursor<Vec<u8>>,
     stdout: ChildStdout,
     child: Child,
-    _permit: Option<OwnedVideoPermit>,
+    _permit: Option<Permit>,
 }
 
 impl Read for StreamingChildReader {
@@ -612,28 +319,21 @@ impl VideoInfoCache {
 }
 
 fn probe_video_info(ffprobe: &str, path: &Path) -> Option<VideoInfo> {
-    let output = Command::new(ffprobe)
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "format=duration:stream=width,height:stream_tags=rotate:stream_side_data=rotation",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut cmd = Command::new(ffprobe);
+    cmd.args([
+        "-hide_banner",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "format=duration:stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let out = run_capture(&mut cmd, None, Duration::from_secs(15))?;
+    let v: serde_json::Value = serde_json::from_slice(&out).ok()?;
     let duration = v
         .get("format")
         .and_then(|f| f.get("duration"))
@@ -924,53 +624,77 @@ fn spawn_video_stream(
 }
 
 fn parse_query_ss(raw_url: &str) -> Option<f64> {
-    let q = raw_url.split('?').nth(1)?;
-    for pair in q.split('&') {
-        if let Some(val) = pair.strip_prefix("ss=") {
-            if let Ok(sec) = val.parse::<f64>() {
-                if sec.is_finite() && sec >= 0.0 {
-                    return Some(sec);
-                }
-            }
-        }
-    }
-    None
+    let sec = query_param(raw_url, "ss")?.parse::<f64>().ok()?;
+    (sec.is_finite() && sec >= 0.0).then_some(sec)
 }
 
 fn parse_query_quality(raw_url: &str) -> Option<u32> {
-    let q = raw_url.split('?').nth(1)?;
-    for pair in q.split('&') {
-        if let Some(val) = pair.strip_prefix("q=") {
-            return match val {
-                "480" => Some(480),
-                "720" => Some(720),
-                "1080" => Some(1080),
-                "1440" => Some(1440),
-                _ => None,
-            };
-        }
-    }
-    None
+    let q = query_param(raw_url, "q")?.parse().ok()?;
+    [480, 720, 1080, 1440].contains(&q).then_some(q)
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
 }
 
 fn json_response(status: u16, body: String) -> Response<Cursor<Vec<u8>>> {
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     Response::from_string(body)
         .with_status_code(StatusCode(status))
-        .with_header(header)
+        .with_header(header("Content-Type", "application/json"))
 }
 
-fn jpeg_response(bytes: Arc<Vec<u8>>) -> Response<Cursor<Vec<u8>>> {
-    let ct = Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap();
-    let cc = Header::from_bytes(
-        &b"Cache-Control"[..],
-        &b"private, max-age=86400, immutable"[..],
-    )
-    .unwrap();
-    Response::from_data(bytes.as_ref().clone())
-        .with_status_code(StatusCode(200))
-        .with_header(ct)
-        .with_header(cc)
+fn respond_error(req: Request, status: u16, msg: &str) {
+    let _ = req.respond(json_response(status, format!(r#"{{"error":"{msg}"}}"#)));
+}
+
+struct SharedBytes(Bytes);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn respond_jpeg(req: Request, bytes: Bytes) {
+    let len = bytes.len();
+    let headers = vec![
+        header("Content-Type", "image/jpeg"),
+        header("Cache-Control", "private, max-age=86400, immutable"),
+    ];
+    let resp = Response::new(StatusCode(200), headers, Cursor::new(SharedBytes(bytes)), Some(len), None);
+    let _ = req.respond(resp.with_chunked_threshold(usize::MAX));
+}
+
+/// `?fb=1` marks Nextcloud Files previews: whatever we cannot render goes back to Nextcloud's own
+/// preview generator. The target is built from the signed id, never from request input.
+fn fallback_location(id: u64, raw_url: &str) -> Option<String> {
+    if query_param(raw_url, "fb") != Some("1") {
+        return None;
+    }
+    let dim = |name| {
+        query_param(raw_url, name)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(256)
+            .clamp(16, 4096)
+    };
+    Some(format!(
+        "/core/preview?fileId={id}&x={}&y={}&a=1&mosaic_fb=1",
+        dim("x"),
+        dim("y")
+    ))
+}
+
+fn respond_image(req: Request, result: Option<Bytes>, fallback: Option<String>) {
+    match (result, fallback) {
+        (Some(bytes), _) => respond_jpeg(req, bytes),
+        (None, Some(location)) => {
+            let resp = Response::empty(StatusCode(307))
+                .with_header(header("Location", &location))
+                .with_header(header("Cache-Control", "private, max-age=300"));
+            let _ = req.respond(resp);
+        }
+        (None, None) => respond_error(req, 404, "not found"),
+    }
 }
 
 fn now_unix() -> u64 {
@@ -980,6 +704,264 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+fn decrypt_path(secret: &[u8], token: &str) -> Option<String> {
+    let raw = URL_SAFE_NO_PAD.decode(token).ok()?;
+    let (nonce, sealed) = raw.split_at_checked(12)?;
+    let key = hmac_sig::hmac_sha256(secret, b"mosaic-path-v1");
+    let plain = ChaCha20Poly1305::new((&key).into())
+        .decrypt(Nonce::from_slice(nonce), sealed)
+        .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+/// Validates `<base64 payload>/<hex hmac>` and returns the payload with a plain path.
+fn verify_token(secret: &[u8], token: &str) -> Result<SignedPayload, (u16, &'static str)> {
+    let (b64, sig) = token
+        .split_once('/')
+        .filter(|(b, s)| !b.is_empty() && !s.is_empty() && !s.contains('/'))
+        .ok_or((400, "bad path"))?;
+    if !hmac_sig::verify_hex(secret, b64.as_bytes(), sig) {
+        return Err((403, "invalid signature"));
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(b64).map_err(|_| (400, "bad encoding"))?;
+    let mut payload: SignedPayload = serde_json::from_slice(&decoded).map_err(|_| (400, "bad payload"))?;
+    if payload.e < now_unix() {
+        return Err((403, "expired"));
+    }
+    if !payload.x.is_empty() {
+        payload.p = decrypt_path(secret, &payload.x).ok_or((400, "bad payload"))?;
+    }
+    Ok(payload)
+}
+
+struct App {
+    canon_root: PathBuf,
+    secret: Vec<u8>,
+    cache: Arc<RamCache>,
+    sched: Arc<Scheduler>,
+    imaging: Arc<Imaging>,
+    vinfo_cache: VideoInfoCache,
+    stream_sem: Arc<Semaphore>,
+    probe_sem: Arc<Semaphore>,
+    vaapi_device: String,
+    ffmpeg: String,
+    ffprobe: String,
+}
+
+impl App {
+    /// Resolves a path and makes sure it is a regular file below the data root.
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let canon = fs::canonicalize(self.canon_root.join(path)).ok()?;
+        (canon.starts_with(&self.canon_root) && canon.is_file()).then_some(canon)
+    }
+
+    fn submit_thumb(self: &Arc<Self>, item: BatchItem, prio: Priority, waiter: Option<Waiter>) {
+        let lane = if item.mime.starts_with("video/") { Lane::Video } else { Lane::Image };
+        let app = self.clone();
+        self.sched.submit((item.id, item.mtime, 0), lane, prio, waiter, move || {
+            app.imaging.thumb(&app.resolve(Path::new(&item.path))?, &item.mime)
+        });
+    }
+
+    fn video_info(&self, key: (u64, i64), canon: &Path) -> Option<VideoInfo> {
+        if let Some(info) = self.vinfo_cache.get(key) {
+            return Some(info);
+        }
+        let _permit = self.probe_sem.acquire(Duration::from_secs(15))?;
+        let info = probe_video_info(&self.ffprobe, canon)?;
+        self.vinfo_cache.insert(key, info.clone());
+        Some(info)
+    }
+
+    fn handle(self: &Arc<Self>, mut req: Request) {
+        let raw_url = req.url().to_string();
+        let path = raw_url.split('?').next().unwrap_or(&raw_url).to_string();
+        let is_get = req.method() == &Method::Get;
+        let is_post = req.method() == &Method::Post;
+
+        if is_get && path == "/health" {
+            let (cached, cache_bytes) = self.cache.stats();
+            let body = serde_json::to_string(&HealthResponse {
+                ok: true,
+                cached,
+                cache_bytes,
+                hmac_enabled: !self.secret.is_empty(),
+            })
+            .unwrap();
+            let _ = req.respond(json_response(200, body));
+            return;
+        }
+
+        if is_get {
+            let route = ["/t/", "/i/", "/v/", "/vinfo/"]
+                .into_iter()
+                .find_map(|prefix| path.strip_prefix(prefix).map(|token| (prefix, token)));
+            let Some((prefix, token)) = route else {
+                return respond_error(req, 404, "not found");
+            };
+            let payload = match verify_token(&self.secret, token) {
+                Ok(p) => p,
+                Err((status, msg)) => return respond_error(req, status, msg),
+            };
+            return match prefix {
+                "/t/" => self.serve_thumb(req, payload, &raw_url),
+                "/i/" => self.serve_view(req, payload, &raw_url),
+                "/v/" => self.serve_stream(req, payload, &raw_url),
+                _ => self.serve_video_info(req, payload),
+            };
+        }
+
+        if is_post && (path == "/prewarm" || path == "/batch") {
+            let mut raw = Vec::new();
+            if req.as_reader().take(2 * 1024 * 1024).read_to_end(&mut raw).is_err() {
+                return respond_error(req, 400, "read failed");
+            }
+            let Ok(batch) = serde_json::from_slice::<BatchRequest>(&raw) else {
+                return respond_error(req, 400, "invalid json");
+            };
+            return if path == "/prewarm" {
+                self.serve_prewarm(req, batch)
+            } else {
+                let app = self.clone();
+                thread::spawn(move || app.serve_batch(req, batch));
+            };
+        }
+
+        respond_error(req, 404, "not found");
+    }
+
+    fn serve_thumb(self: &Arc<Self>, req: Request, payload: SignedPayload, raw_url: &str) {
+        let fallback = fallback_location(payload.i, raw_url);
+        if let Some(known) = self.sched.lookup((payload.i, payload.m, 0)) {
+            return respond_image(req, known, fallback);
+        }
+        let item = BatchItem {
+            id: payload.i,
+            path: payload.p,
+            mtime: payload.m,
+            mime: payload.t,
+        };
+        // Thumbnails fit into the socket buffer, so the worker is not held up by slow clients
+        let waiter: Waiter = Box::new(move |result| respond_image(req, result, fallback));
+        self.submit_thumb(item, Priority::High, Some(waiter));
+    }
+
+    fn serve_view(self: &Arc<Self>, req: Request, payload: SignedPayload, raw_url: &str) {
+        let fallback = fallback_location(payload.i, raw_url);
+        let wanted = query_param(raw_url, "w").and_then(|v| v.parse().ok()).unwrap_or(2560u32);
+        let max_dim = if wanted <= 1024 { 1024 } else { 2560 };
+        let key = (payload.i, payload.m, max_dim);
+        // Megabyte-sized bodies are written on their own thread: a slow client blocks nobody else
+        let respond = move |result| {
+            thread::spawn(move || respond_image(req, result, fallback));
+        };
+        if let Some(known) = self.sched.lookup(key) {
+            return respond(known);
+        }
+        let app = self.clone();
+        self.sched
+            .submit(key, Lane::Image, Priority::High, Some(Box::new(respond)), move || {
+                app.imaging
+                    .view(&app.resolve(Path::new(&payload.p))?, &payload.t, max_dim)
+            });
+    }
+
+    fn serve_video_info(self: &Arc<Self>, req: Request, payload: SignedPayload) {
+        let app = self.clone();
+        let key = (payload.i, payload.m);
+        let respond = move |info: Option<VideoInfo>| match info {
+            Some(info) => {
+                let body = serde_json::to_string(&info).unwrap();
+                let _ = req.respond(
+                    json_response(200, body).with_header(header("Cache-Control", "private, max-age=3600")),
+                );
+            }
+            None => respond_error(req, 404, "probe failed"),
+        };
+        if let Some(info) = self.vinfo_cache.get(key) {
+            return respond(Some(info));
+        }
+        thread::spawn(move || {
+            let info = app
+                .resolve(Path::new(&payload.p))
+                .and_then(|canon| app.video_info(key, &canon));
+            respond(info);
+        });
+    }
+
+    fn serve_stream(self: &Arc<Self>, req: Request, payload: SignedPayload, raw_url: &str) {
+        let start_sec = parse_query_ss(raw_url);
+        let quality = parse_query_quality(raw_url);
+        let app = self.clone();
+        thread::spawn(move || {
+            let Some(canon) = app.resolve(Path::new(&payload.p)) else {
+                return respond_error(req, 404, "not found");
+            };
+            let Some(permit) = app.stream_sem.acquire(Duration::from_secs(15)) else {
+                return respond_error(req, 503, "too many streams");
+            };
+            let info = app.video_info((payload.i, payload.m), &canon);
+            let stream = spawn_video_stream(&app.ffmpeg, &app.vaapi_device, &canon, start_sec, quality, info.as_ref());
+            let Some(mut reader) = stream else {
+                drop(permit);
+                return respond_error(req, 500, "transcode failed");
+            };
+            reader._permit = Some(permit);
+            let headers = vec![header("Content-Type", "video/mp4"), header("Cache-Control", "no-store")];
+            let _ = req.respond(Response::new(StatusCode(200), headers, reader, None, None));
+        });
+    }
+
+    fn serve_prewarm(self: &Arc<Self>, req: Request, batch: BatchRequest) {
+        let mut queued = 0;
+        for item in batch.items.into_iter().chain(batch.lookahead) {
+            if self.sched.lookup((item.id, item.mtime, 0)).is_none() {
+                self.submit_thumb(item, Priority::Low, None);
+                queued += 1;
+            }
+        }
+        let _ = req.respond(json_response(202, format!(r#"{{"queued":{queued}}}"#)));
+    }
+
+    fn serve_batch(self: &Arc<Self>, req: Request, batch: BatchRequest) {
+        let (tx, rx) = mpsc::channel();
+        for item in batch.items {
+            let id = item.id;
+            if let Some(known) = self.sched.lookup((item.id, item.mtime, 0)) {
+                let _ = tx.send((id, known));
+                continue;
+            }
+            let tx = tx.clone();
+            let waiter: Waiter = Box::new(move |result| {
+                let _ = tx.send((id, result));
+            });
+            self.submit_thumb(item, Priority::High, Some(waiter));
+        }
+        drop(tx);
+        let thumbs = rx
+            .into_iter()
+            .filter_map(|(id, bytes)| {
+                let bytes = bytes?;
+                let mut url = String::with_capacity(27 + bytes.len() * 4 / 3);
+                url.push_str("data:image/jpeg;base64,");
+                BASE64.encode_string(bytes.as_ref(), &mut url);
+                Some((id.to_string(), url))
+            })
+            .collect();
+        let body = serde_json::to_string(&BatchResponse { thumbs }).unwrap();
+        let _ = req.respond(json_response(200, body));
+    }
+}
+
+/// tiny_http writes headers and body separately. On the proxy's keep-alive connections Nagle's
+/// algorithm would then hold back every response for ~40 ms until the delayed ACK arrives.
+/// Accepted sockets inherit TCP_NODELAY from the listener.
+fn bind_server(addr: &str) -> Result<Server, Box<dyn std::error::Error + Send + Sync>> {
+    let listener = TcpListener::bind(addr)?;
+    socket2::SockRef::from(&listener).set_tcp_nodelay(true)?;
+    Server::from_listener(listener, None)
+}
+
 fn main() {
     let cfg = parse_args();
     let canon_root = fs::canonicalize(&cfg.root).unwrap_or_else(|e| {
@@ -987,461 +969,149 @@ fn main() {
         std::process::exit(1);
     });
 
-    let secret: Arc<Vec<u8>> = if let Some(ref sf) = cfg.secret_file {
-        let raw = fs::read_to_string(sf).unwrap_or_else(|e| {
-            eprintln!("Failed to read secret file {:?}: {}", sf, e);
-            std::process::exit(1);
-        });
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            eprintln!("Secret file {:?} is empty", sf);
-            std::process::exit(1);
+    let secret = match cfg.secret_file {
+        Some(ref sf) => {
+            let raw = fs::read_to_string(sf).unwrap_or_else(|e| {
+                eprintln!("Failed to read secret file {:?}: {}", sf, e);
+                std::process::exit(1);
+            });
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                eprintln!("Secret file {:?} is empty", sf);
+                std::process::exit(1);
+            }
+            trimmed.as_bytes().to_vec()
         }
-        Arc::new(trimmed.as_bytes().to_vec())
-    } else {
-        Arc::new(Vec::new())
+        None => Vec::new(),
     };
 
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(cfg.threads)
-            .build()
-            .expect("failed to build rayon pool"),
-    );
-    let cache = Arc::new(RamCache::new(cfg.cache_mb * 1024 * 1024));
-    let vinfo_cache = Arc::new(VideoInfoCache::new());
-    let flight = Arc::new(Singleflight::new());
-    let video_sem = Arc::new(VideoSemaphore::new(3));
-    let stream_sem = Arc::new(VideoSemaphore::new(6));
-    let server = Arc::new(Server::http(&cfg.bind).unwrap_or_else(|e| {
+    let server = Arc::new(bind_server(&cfg.bind).unwrap_or_else(|e| {
         eprintln!("Failed to bind {}: {}", cfg.bind, e);
         std::process::exit(1);
     }));
 
     eprintln!(
-        "mosaic-thumbd listening on {} (root={:?}, cache={}MB, threads={}, thumb={}px, q={}, hmac={})",
+        "mosaic-thumbd listening on {} (root={:?}, cache={}MB, decode={}MB, threads={}, thumb={}px, q={}, hmac={})",
         cfg.bind,
         canon_root,
         cfg.cache_mb,
+        cfg.decode_mb,
         cfg.threads,
         cfg.thumb_size,
         cfg.quality,
         !secret.is_empty()
     );
 
-    let vaapi_device = Arc::new(cfg.vaapi_device);
-    let vips_bin: Arc<Option<PathBuf>> = Arc::new(cfg.vips_bin);
-    let ffmpeg = Arc::new(cfg.ffmpeg);
-    let ffprobe = Arc::new(cfg.ffprobe);
+    let cache = Arc::new(RamCache::new(cfg.cache_mb * 1024 * 1024));
+    let app = Arc::new(App {
+        canon_root,
+        secret,
+        sched: Scheduler::start(cache.clone(), cfg.threads, VIDEO_THUMB_WORKERS),
+        cache,
+        imaging: Arc::new(Imaging {
+            vips_bin: cfg.vips_bin.filter(|p| p.is_file()),
+            ffmpeg: cfg.ffmpeg.clone(),
+            budget: Budget::new(cfg.decode_mb * 1024 * 1024),
+            thumb_size: cfg.thumb_size,
+            quality: cfg.quality,
+        }),
+        vinfo_cache: VideoInfoCache::new(),
+        stream_sem: Semaphore::new(MAX_STREAMS),
+        probe_sem: Semaphore::new(MAX_PROBES),
+        vaapi_device: cfg.vaapi_device,
+        ffmpeg: cfg.ffmpeg,
+        ffprobe: cfg.ffprobe,
+    });
 
-    let acceptor_count = 16usize;
-    let mut handles = Vec::with_capacity(acceptor_count);
-    for _ in 0..acceptor_count {
-        let server = server.clone();
-        let pool = pool.clone();
-        let cache = cache.clone();
-        let vinfo_cache = vinfo_cache.clone();
-        let flight = flight.clone();
-        let video_sem = video_sem.clone();
-        let stream_sem = stream_sem.clone();
-        let canon_root = canon_root.clone();
-        let secret = secret.clone();
-        let vaapi_device = vaapi_device.clone();
-        let vips_bin = vips_bin.clone();
-        let ffmpeg = ffmpeg.clone();
-        let ffprobe = ffprobe.clone();
-        let thumb_size = cfg.thumb_size;
-        let quality = cfg.quality;
-
-        handles.push(thread::spawn(move || {
-            for mut req in server.incoming_requests() {
-                let raw_url = req.url().to_string();
-                let path_only = raw_url.split('?').next().unwrap_or(&raw_url);
-
-                if req.method() == &Method::Get && path_only == "/health" {
-                    let (cached, cache_bytes) = cache.stats();
-                    let body = serde_json::to_string(&HealthResponse {
-                        ok: true,
-                        cached,
-                        cache_bytes,
-                        hmac_enabled: !secret.is_empty(),
-                    })
-                    .unwrap();
-                    let _ = req.respond(json_response(200, body));
-                    continue;
+    let acceptors: Vec<_> = (0..ACCEPTORS)
+        .map(|_| {
+            let server = server.clone();
+            let app = app.clone();
+            thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    app.handle(req);
                 }
+            })
+        })
+        .collect();
+    for handle in acceptors {
+        let _ = handle.join();
+    }
+}
 
-                if req.method() == &Method::Get && path_only.starts_with("/vinfo/") {
-                    let rest = &path_only[7..];
-                    let mut parts = rest.split('/');
-                    let b64 = parts.next().unwrap_or("");
-                    let sig = parts.next().unwrap_or("");
-                    if b64.is_empty() || sig.is_empty() || parts.next().is_some() {
-                        let _ = req.respond(json_response(400, r#"{"error":"bad path"}"#.to_string()));
-                        continue;
-                    }
-                    if !hmac_sig::verify_hex(&secret, b64.as_bytes(), sig) {
-                        let _ = req.respond(json_response(403, r#"{"error":"invalid signature"}"#.to_string()));
-                        continue;
-                    }
-                    let decoded = match URL_SAFE_NO_PAD.decode(b64) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad encoding"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let payload: SignedPayload = match serde_json::from_slice(&decoded) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad payload"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    if payload.e < now_unix() {
-                        let _ = req.respond(json_response(403, r#"{"error":"expired"}"#.to_string()));
-                        continue;
-                    }
-                    let key = (payload.i, payload.m);
-                    let info = if let Some(cached_info) = vinfo_cache.get(key) {
-                        cached_info
-                    } else {
-                        let full_path = canon_root.join(&payload.p);
-                        let canon = match fs::canonicalize(&full_path) {
-                            Ok(c) if c.starts_with(&canon_root) && c.is_file() => c,
-                            _ => {
-                                let _ = req.respond(json_response(404, r#"{"error":"not found"}"#.to_string()));
-                                continue;
-                            }
-                        };
-                        match probe_video_info(&ffprobe, &canon) {
-                            Some(vi) => {
-                                vinfo_cache.insert(key, vi.clone());
-                                vi
-                            }
-                            None => {
-                                let _ = req.respond(json_response(404, r#"{"error":"probe failed"}"#.to_string()));
-                                continue;
-                            }
-                        }
-                    };
-                    let body = serde_json::to_string(&info).unwrap();
-                    let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-                    let cc = Header::from_bytes(&b"Cache-Control"[..], &b"private, max-age=3600"[..]).unwrap();
-                    let _ = req.respond(
-                        Response::from_string(body)
-                            .with_status_code(StatusCode(200))
-                            .with_header(ct)
-                            .with_header(cc),
-                    );
-                    continue;
-                }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-                if req.method() == &Method::Get && path_only.starts_with("/v/") {
-                    let rest = &path_only[3..];
-                    let mut parts = rest.split('/');
-                    let b64 = parts.next().unwrap_or("");
-                    let sig = parts.next().unwrap_or("");
-                    if b64.is_empty() || sig.is_empty() || parts.next().is_some() {
-                        let _ = req.respond(json_response(400, r#"{"error":"bad path"}"#.to_string()));
-                        continue;
-                    }
-                    if !hmac_sig::verify_hex(&secret, b64.as_bytes(), sig) {
-                        let _ = req.respond(json_response(403, r#"{"error":"invalid signature"}"#.to_string()));
-                        continue;
-                    }
-                    let decoded = match URL_SAFE_NO_PAD.decode(b64) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad encoding"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let payload: SignedPayload = match serde_json::from_slice(&decoded) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad payload"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    if payload.e < now_unix() {
-                        let _ = req.respond(json_response(403, r#"{"error":"expired"}"#.to_string()));
-                        continue;
-                    }
-                    let full_path = canon_root.join(&payload.p);
-                    let canon = match fs::canonicalize(&full_path) {
-                        Ok(c) if c.starts_with(&canon_root) && c.is_file() => c,
-                        _ => {
-                            let _ = req.respond(json_response(404, r#"{"error":"not found"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let key = (payload.i, payload.m);
-                    let start_sec = parse_query_ss(&raw_url);
-                    let req_q = parse_query_quality(&raw_url);
-                    let stream_sem_t = stream_sem.clone();
-                    let vinfo_cache_t = vinfo_cache.clone();
-                    let ffprobe_t = ffprobe.clone();
-                    let ffmpeg_t = ffmpeg.clone();
-                    let vaapi_t = vaapi_device.clone();
-                    thread::spawn(move || {
-                        let permit = stream_sem_t.acquire_owned();
-                        let info = vinfo_cache_t.get(key).or_else(|| {
-                            let vi = probe_video_info(&ffprobe_t, &canon)?;
-                            vinfo_cache_t.insert(key, vi.clone());
-                            Some(vi)
-                        });
-                        match spawn_video_stream(&ffmpeg_t, &vaapi_t, &canon, start_sec, req_q, info.as_ref()) {
-                            Some(mut reader) => {
-                                reader._permit = Some(permit);
-                                let headers = vec![
-                                    Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
-                                    Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
-                                ];
-                                let resp = Response::new(StatusCode(200), headers, reader, None, None);
-                                let _ = req.respond(resp);
-                            }
-                            None => {
-                                drop(permit);
-                                let _ = req.respond(json_response(500, r#"{"error":"transcode failed"}"#.to_string()));
-                            }
-                        }
-                    });
-                    continue;
-                }
-
-                if req.method() == &Method::Get && path_only.starts_with("/i/") {
-                    let rest = &path_only[3..];
-                    let mut parts = rest.split('/');
-                    let b64 = parts.next().unwrap_or("");
-                    let sig = parts.next().unwrap_or("");
-                    if b64.is_empty() || sig.is_empty() || parts.next().is_some() {
-                        let _ = req.respond(json_response(400, r#"{"error":"bad path"}"#.to_string()));
-                        continue;
-                    }
-                    if !hmac_sig::verify_hex(&secret, b64.as_bytes(), sig) {
-                        let _ = req.respond(json_response(403, r#"{"error":"invalid signature"}"#.to_string()));
-                        continue;
-                    }
-                    let decoded = match URL_SAFE_NO_PAD.decode(b64) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad encoding"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let payload: SignedPayload = match serde_json::from_slice(&decoded) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad payload"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    if payload.e < now_unix() {
-                        let _ = req.respond(json_response(403, r#"{"error":"expired"}"#.to_string()));
-                        continue;
-                    }
-                    let max_dim = parse_query_w(&raw_url);
-                    let full_path = canon_root.join(&payload.p);
-                    match get_or_generate_view_jpeg(
-                        payload.i,
-                        payload.m,
-                        &full_path,
-                        &payload.t,
-                        max_dim,
-                        &canon_root,
-                        vips_bin.as_deref(),
-                        &cache,
-                        &flight,
-                    ) {
-                        Some(bytes) => {
-                            let _ = req.respond(jpeg_response(bytes));
-                        }
-                        None => {
-                            let _ = req.respond(json_response(404, r#"{"error":"not found"}"#.to_string()));
-                        }
-                    }
-                    continue;
-                }
-
-                if req.method() == &Method::Get && path_only.starts_with("/t/") {
-                    let rest = &path_only[3..];
-                    let mut parts = rest.split('/');
-                    let b64 = parts.next().unwrap_or("");
-                    let sig = parts.next().unwrap_or("");
-                    if b64.is_empty() || sig.is_empty() || parts.next().is_some() {
-                        let _ = req.respond(json_response(400, r#"{"error":"bad path"}"#.to_string()));
-                        continue;
-                    }
-                    if !hmac_sig::verify_hex(&secret, b64.as_bytes(), sig) {
-                        let _ = req.respond(json_response(403, r#"{"error":"invalid signature"}"#.to_string()));
-                        continue;
-                    }
-                    let decoded = match URL_SAFE_NO_PAD.decode(b64) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad encoding"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let payload: SignedPayload = match serde_json::from_slice(&decoded) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"bad payload"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    if payload.e < now_unix() {
-                        let _ = req.respond(json_response(403, r#"{"error":"expired"}"#.to_string()));
-                        continue;
-                    }
-                    let full_path = canon_root.join(&payload.p);
-                    match get_or_generate_jpeg(
-                        payload.i,
-                        payload.m,
-                        &full_path,
-                        &payload.t,
-                        &canon_root,
-                        &ffmpeg,
-                        vips_bin.as_deref(),
-                        &cache,
-                        &flight,
-                        &video_sem,
-                        thumb_size,
-                        quality,
-                    ) {
-                        Some(bytes) => {
-                            let _ = req.respond(jpeg_response(bytes));
-                        }
-                        None => {
-                            let _ = req.respond(json_response(404, r#"{"error":"not found"}"#.to_string()));
-                        }
-                    }
-                    continue;
-                }
-
-                if req.method() == &Method::Post && path_only == "/prewarm" {
-                    let mut raw = Vec::new();
-                    if req.as_reader().take(2 * 1024 * 1024).read_to_end(&mut raw).is_err() {
-                        let _ = req.respond(json_response(400, r#"{"error":"read failed"}"#.to_string()));
-                        continue;
-                    }
-                    let batch: BatchRequest = match serde_json::from_slice(&raw) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"invalid json"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let uncached: Vec<BatchItem> = batch
-                        .items
-                        .into_iter()
-                        .filter(|item| cache.get((item.id, item.mtime, 0)).is_none())
-                        .collect();
-                    let uncached_look: Vec<BatchItem> = batch
-                        .lookahead
-                        .into_iter()
-                        .filter(|item| cache.get((item.id, item.mtime, 0)).is_none())
-                        .collect();
-                    let queued = uncached.len() + uncached_look.len();
-                    if queued > 0 {
-                        let pool_bg = pool.clone();
-                        let cache_bg = cache.clone();
-                        let flight_bg = flight.clone();
-                        let video_sem_bg = video_sem.clone();
-                        let canon_root_bg = canon_root.clone();
-                        let ffmpeg_bg = ffmpeg.clone();
-                        let vips_bg = vips_bin.clone();
-                        pool_bg.spawn(move || {
-                            uncached.par_iter().for_each(|item| {
-                                let _ = get_or_generate_jpeg(
-                                    item.id,
-                                    item.mtime,
-                                    Path::new(&item.path),
-                                    &item.mime,
-                                    &canon_root_bg,
-                                    &ffmpeg_bg,
-                                    vips_bg.as_deref(),
-                                    &cache_bg,
-                                    &flight_bg,
-                                    &video_sem_bg,
-                                    thumb_size,
-                                    quality,
-                                );
-                            });
-                            uncached_look.par_iter().for_each(|item| {
-                                let _ = get_or_generate_jpeg(
-                                    item.id,
-                                    item.mtime,
-                                    Path::new(&item.path),
-                                    &item.mime,
-                                    &canon_root_bg,
-                                    &ffmpeg_bg,
-                                    vips_bg.as_deref(),
-                                    &cache_bg,
-                                    &flight_bg,
-                                    &video_sem_bg,
-                                    thumb_size,
-                                    quality,
-                                );
-                            });
-                        });
-                    }
-                    let _ = req.respond(json_response(202, format!(r#"{{"queued":{queued}}}"#)));
-                    continue;
-                }
-
-                if req.method() == &Method::Post && path_only == "/batch" {
-                    let mut raw = Vec::new();
-                    if req.as_reader().take(2 * 1024 * 1024).read_to_end(&mut raw).is_err() {
-                        let _ = req.respond(json_response(400, r#"{"error":"read failed"}"#.to_string()));
-                        continue;
-                    }
-                    let batch: BatchRequest = match serde_json::from_slice(&raw) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            let _ = req.respond(json_response(400, r#"{"error":"invalid json"}"#.to_string()));
-                            continue;
-                        }
-                    };
-                    let thumbs: HashMap<String, String> = pool.install(|| {
-                        batch
-                            .items
-                            .par_iter()
-                            .filter_map(|item| {
-                                let bytes = get_or_generate_jpeg(
-                                    item.id,
-                                    item.mtime,
-                                    Path::new(&item.path),
-                                    &item.mime,
-                                    &canon_root,
-                                    &ffmpeg,
-                                    vips_bin.as_deref(),
-                                    &cache,
-                                    &flight,
-                                    &video_sem,
-                                    thumb_size,
-                                    quality,
-                                )?;
-                                let mut url =
-                                    String::with_capacity(23 + (bytes.len() * 4) / 3 + 4);
-                                url.push_str("data:image/jpeg;base64,");
-                                BASE64.encode_string(bytes.as_ref(), &mut url);
-                                Some((item.id.to_string(), url))
-                            })
-                            .collect()
-                    });
-                    let body = serde_json::to_string(&BatchResponse { thumbs }).unwrap();
-                    let _ = req.respond(json_response(200, body));
-                    continue;
-                }
-
-                let _ = req.respond(json_response(404, r#"{"error":"not found"}"#.to_string()));
-            }
-        }));
+    fn token(secret: &[u8], payload: &str) -> String {
+        let b64 = URL_SAFE_NO_PAD.encode(payload);
+        let sig: String = hmac_sig::hmac_sha256(secret, b64.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("{b64}/{sig}")
     }
 
-    for h in handles {
-        let _ = h.join();
+    #[test]
+    fn plain_and_encrypted_paths_are_accepted() {
+        let e = now_unix() + 60;
+        let t = token(b"k", &format!(r#"{{"i":1,"m":2,"p":"u/files/a.jpg","t":"image/jpeg","e":{e}}}"#));
+        assert_eq!(verify_token(b"k", &t).ok().unwrap().p, "u/files/a.jpg");
+
+        let key = hmac_sig::hmac_sha256(b"k", b"mosaic-path-v1");
+        let nonce = [7u8; 12];
+        let mut raw = nonce.to_vec();
+        raw.extend(
+            ChaCha20Poly1305::new((&key).into())
+                .encrypt(Nonce::from_slice(&nonce), b"u/files/b.jpg".as_ref())
+                .unwrap(),
+        );
+        let x = URL_SAFE_NO_PAD.encode(raw);
+        let t = token(b"k", &format!(r#"{{"i":1,"m":2,"x":"{x}","t":"image/jpeg","e":{e}}}"#));
+        assert_eq!(verify_token(b"k", &t).ok().unwrap().p, "u/files/b.jpg");
+    }
+
+    #[test]
+    fn forged_expired_and_malformed_tokens_are_rejected() {
+        let t = token(b"k", r#"{"i":1,"m":2,"p":"a","t":"image/jpeg","e":1}"#);
+        assert_eq!(verify_token(b"k", &t).err().unwrap(), (403, "expired"));
+        assert_eq!(verify_token(b"other", &t).err().unwrap().0, 403);
+        assert_eq!(verify_token(b"", &t).err().unwrap().0, 403);
+        for bad in ["", "/", "a", "a/", "/b", "a/b/c"] {
+            assert_eq!(verify_token(b"k", bad).err().unwrap().0, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn keep_alive_responses_are_not_delayed() {
+        use std::io::Write;
+        let server = bind_server("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        thread::spawn(move || {
+            for req in server.incoming_requests() {
+                respond_jpeg(req, Arc::new(vec![b'x'; 10_000]));
+            }
+        });
+        let mut conn = std::net::TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        for _ in 0..20 {
+            conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 16384];
+            while !got.ends_with(&[b'x'; 10_000]) {
+                let n = conn.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_millis(400), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn fallback_uses_only_the_signed_id() {
+        assert_eq!(fallback_location(9, "/t/a/b?x=64&y=64"), None);
+        assert_eq!(
+            fallback_location(9, "/t/a/b?fb=1&x=64&y=//evil&fileId=1").unwrap(),
+            "/core/preview?fileId=9&x=64&y=256&a=1&mosaic_fb=1"
+        );
     }
 }

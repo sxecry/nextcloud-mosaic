@@ -3,9 +3,29 @@
       xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
     <id>mosaic</id>
     <name>Mozaik</name>
-    <summary>Fast, zero-config mosaic photo and video gallery powered by a Rust daemon</summary>
-    <description><![CDATA[Fast, zero-config mosaic photo and video gallery for Nextcloud with a companion Rust daemon (mosaic-thumbd), YouTube-style Intel VA-API video streaming, smooth 2560px cross-fade image viewer, privacy blur/hide mode, and standalone public share pages.]]></description>
-    <version>1.0.0</version>
+    <summary lang="en">Fast mosaic photo and video gallery with a small Rust daemon</summary>
+    <summary lang="hu">Gyors mozaik kép- és videógaléria egy kis Rust daemonnal</summary>
+    <description lang="en"><![CDATA[Every photo and video in your storage in one fast mosaic, newest first. No libraries to configure and no previews written to disk.
+
+- **Timeline:** search, photo and video filter, three tile sizes
+- **Image viewer:** opens instantly, then sharpens to 2560px
+- **Video player:** selectable quality, hardware transcoding on Intel GPUs
+- **Files integration:** opens images and videos in the Mosaic viewer
+- **Hidden items:** blurred in Mosaic and in Files, open only when clicked directly
+- **Public sharing:** one-click link that works without a login
+
+Requires the companion daemon `mosaic-thumbd` and a reverse proxy rule on the web server.]]></description>
+    <description lang="hu"><![CDATA[A tárhelyeden lévő összes kép és videó egyetlen gyors mozaikban, a legújabbakkal elöl. Nem kell könyvtárakat beállítani, és nem ír előnézeteket a lemezre.
+
+- **Idővonal:** keresés, kép- és videószűrő, háromféle csempeméret
+- **Képnéző:** azonnal nyílik, majd 2560 képpontosra élesedik
+- **Videólejátszó:** választható minőség, hardveres átkódolás Intel GPU-n
+- **Fájlok integráció:** a képeket és videókat a Mozaik nézője nyitja meg
+- **Elrejtett elemek:** a Mozaikban és a Fájlokban is homályosak, csak közvetlen kattintásra nyílnak meg
+- **Publikus megosztás:** egy kattintással link, amely bejelentkezés nélkül is működik
+
+A működéséhez a `mosaic-thumbd` daemon és egy reverse proxy szabály kell a webszerveren.]]></description>
+    <version>1.2.0</version>
     <licence>mit</licence>
     <author>Nextcloud Mosaic Contributors</author>
     <namespace>Mosaic</namespace>

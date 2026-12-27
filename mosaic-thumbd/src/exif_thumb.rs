@@ -157,7 +157,7 @@ fn parse_tiff(tiff: &[u8], min_thumb_dim: u16) -> ExifInfo {
 }
 
 pub fn read_exif_info(path: &Path, min_thumb_dim: u16) -> ExifInfo {
-    let mut info = ExifInfo {
+    let info = ExifInfo {
         orientation: 1,
         thumbnail: None,
     };
@@ -171,6 +171,14 @@ pub fn read_exif_info(path: &Path, min_thumb_dim: u16) -> ExifInfo {
         Err(_) => return info,
     };
     buf.truncate(n);
+    parse_jpeg_exif(&buf, min_thumb_dim)
+}
+
+fn parse_jpeg_exif(buf: &[u8], min_thumb_dim: u16) -> ExifInfo {
+    let mut info = ExifInfo {
+        orientation: 1,
+        thumbnail: None,
+    };
     if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
         return info;
     }
@@ -183,7 +191,8 @@ pub fn read_exif_info(path: &Path, min_thumb_dim: u16) -> ExifInfo {
         while i < buf.len() && buf[i] == 0xFF {
             i += 1;
         }
-        if i + 2 > buf.len() {
+        // marker byte + 2 length bytes must all be inside the buffer
+        if i + 3 > buf.len() {
             break;
         }
         let marker = buf[i];
@@ -208,4 +217,48 @@ pub fn read_exif_info(path: &Path, min_thumb_dim: u16) -> ExifInfo {
     }
 
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<u8> {
+        // SOI, APP1 with a little-endian TIFF: IFD0 { Orientation = 6 }, no IFD1
+        let mut tiff = b"II\x2a\x00\x08\x00\x00\x00\x01\x00".to_vec();
+        tiff.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        tiff.extend_from_slice(&[0, 0, 0, 0]);
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn reads_orientation() {
+        assert_eq!(parse_jpeg_exif(&sample(), 160).orientation, 6);
+    }
+
+    #[test]
+    fn fill_bytes_at_the_end_do_not_panic() {
+        parse_jpeg_exif(&[0xFF, 0xD8, 0xFF, 0xFF, 0xE0, 0x00], 160);
+    }
+
+    #[test]
+    fn truncated_or_corrupted_input_never_panics() {
+        let base = sample();
+        for end in 0..=base.len() {
+            for pos in 0..end {
+                for val in [0x00, 0x01, 0x7F, 0xFF] {
+                    let mut b = base[..end].to_vec();
+                    b[pos] = val;
+                    parse_jpeg_exif(&b, 160);
+                    jpeg_dimensions(&b);
+                    parse_tiff(&b, 160);
+                }
+            }
+        }
+    }
 }

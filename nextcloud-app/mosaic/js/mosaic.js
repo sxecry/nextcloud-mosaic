@@ -111,6 +111,9 @@
     if (toastEl) document.body.appendChild(toastEl);
 
     const BATCH_SIZE = 72;
+    const EAGER_TILES = 48;
+    const PRELOAD_PX = 1400;
+    const LIST_TIMEOUT_MS = 20000;
     const PHOTO_CHUNK_SIZE = 8;
     const VIDEO_CHUNK_SIZE = 2;
     const MAX_CONCURRENT_CHUNKS = 6;
@@ -134,18 +137,28 @@
         playerCtrl: null,
         requestGen: 0,
         abortCtrl: null,
+        retryAt: 0,
+        retryCount: 0,
         thumbQueue: [],
         activeThumbWorkers: 0,
     };
 
     let toastTimer = null;
     let searchTimer = null;
-    let touchStartX = null;
+    let touchStart = null;
+    let hideChain = Promise.resolve();
 
     function getRequestToken() {
         return (window.OC && window.OC.requestToken) ||
             (document.head && document.head.dataset && document.head.dataset.requesttoken) ||
             '';
+    }
+
+    // Browser shortcuts (Ctrl+S, Ctrl+F...) and typing must never trigger player or share actions
+    function isShortcutBlocked(e) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return true;
+        const t = e.target;
+        return Boolean(t && t.closest && t.closest('input:not([type="range"]), textarea, select, [contenteditable="true"]'));
     }
 
     function encodeRelPath(relPath) {
@@ -344,7 +357,13 @@
         return -1;
     }
 
-    async function toggleHideItem(item) {
+    // One request at a time: the server rewrites the whole hidden list on every toggle
+    function toggleHideItem(item) {
+        hideChain = hideChain.then(() => sendHideToggle(item));
+        return hideChain;
+    }
+
+    async function sendHideToggle(item) {
         try {
             const resp = await fetch(`${apiBase}/api/hide/${item.id}`, {
                 method: 'POST',
@@ -389,6 +408,32 @@
         }
     }
 
+    function corePreviewUrl(item) {
+        const path = '/core/preview';
+        const base = window.OC && window.OC.generateUrl ? window.OC.generateUrl(path) : path;
+        return `${base}?fileId=${item.id}&x=512&y=512&a=1&mosaic_fb=1`;
+    }
+
+    // #content is the element that scrolls. Observer margins only apply to their own root, so with
+    // the default (viewport) root nothing would load before it is already visible.
+    const contentEl = document.getElementById('content');
+    const scrollRoot = contentEl && /auto|scroll/.test(getComputedStyle(contentEl).overflowY) ? contentEl : null;
+
+    // Tiles near the viewport load; tiles that were scrolled past before their image arrived give
+    // their request up again, so the visible ones do not queue behind them.
+    const thumbObserver = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+            const img = entry.target.querySelector('img');
+            if (!img || !img.dataset.src) {
+                thumbObserver.unobserve(entry.target);
+            } else if (!entry.isIntersecting) {
+                img.removeAttribute('src');
+            } else if (!img.hasAttribute('src')) {
+                img.src = img.dataset.src;
+            }
+        });
+    }, { root: scrollRoot, rootMargin: '1200px 0px' }) : null;
+
     function createTile(item, index) {
         const tile = document.createElement('div');
         tile.className = 'mosaic-tile loading'
@@ -401,19 +446,29 @@
         img.alt = item.name;
         img.decoding = 'async';
         if (item.thumbUrl) {
-            img.loading = index < 48 ? 'eager' : 'lazy';
-            if (index < 24 && 'fetchPriority' in img) {
-                img.fetchPriority = 'high';
-            }
             img.addEventListener('load', () => {
+                delete img.dataset.src;
                 tile.classList.remove('loading');
                 img.classList.add('loaded');
             });
             img.addEventListener('error', () => {
+                // Not renderable by the daemon, daemon down or expired URL: ask Nextcloud once
+                delete img.dataset.src;
+                if (!img.dataset.fallback) {
+                    img.dataset.fallback = '1';
+                    img.src = corePreviewUrl(item);
+                    return;
+                }
                 tile.classList.remove('loading');
                 tile.classList.add('missing');
             });
-            img.src = item.thumbUrl;
+            if (index < EAGER_TILES || !thumbObserver) {
+                if (index < 24 && 'fetchPriority' in img) img.fetchPriority = 'high';
+                img.src = item.thumbUrl;
+            } else {
+                img.dataset.src = item.thumbUrl;
+                thumbObserver.observe(tile);
+            }
         }
         tile.appendChild(img);
 
@@ -480,10 +535,8 @@
         overlay.appendChild(actions);
         tile.appendChild(overlay);
 
-        tile.addEventListener('click', () => {
-            if (item.hidden && !state.showHidden) return;
-            openLightbox(index);
-        });
+        // A direct click opens hidden items too; stepping and preloading keep skipping them
+        tile.addEventListener('click', () => openLightbox(index));
 
         return tile;
     }
@@ -583,12 +636,24 @@
         pumpThumbQueue();
     }
 
-    function ensureViewportFilled() {
-        if (state.loading || !state.hasMore) return;
-        const rect = sentinel.getBoundingClientRect();
-        if (rect.top <= window.innerHeight + 900) {
+    // Decides from the actual distance on every scroll. An observer only reports changes: if the end
+    // of the list is still in range after a page has arrived, it would never fire again.
+    function loadMoreIfNeeded() {
+        if (state.loading || !state.hasMore || Date.now() < state.retryAt) return;
+        const viewBottom = scrollRoot ? scrollRoot.getBoundingClientRect().bottom : window.innerHeight;
+        if (sentinel.getBoundingClientRect().top <= viewBottom + PRELOAD_PX) {
             loadMore(false);
         }
+    }
+
+    let scrollCheckQueued = false;
+    function queueLoadCheck() {
+        if (scrollCheckQueued) return;
+        scrollCheckQueued = true;
+        requestAnimationFrame(() => {
+            scrollCheckQueued = false;
+            loadMoreIfNeeded();
+        });
     }
 
     async function loadMore(reset) {
@@ -605,7 +670,10 @@
             state.total = 0;
             state.hasMore = true;
             state.loading = false;
+            state.retryAt = 0;
+            state.retryCount = 0;
             grid.innerHTML = '';
+            if (thumbObserver) thumbObserver.disconnect();
         }
         if (state.loading || !state.hasMore) return;
         if (!state.abortCtrl) state.abortCtrl = new AbortController();
@@ -627,11 +695,13 @@
         try {
             const resp = await fetch(`${apiBase}/api/list?${params.toString()}`, {
                 credentials: 'same-origin',
-                signal,
+                signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(LIST_TIMEOUT_MS)]) : signal,
             });
             if (gen !== state.requestGen) return;
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const data = await resp.json();
+            if (gen !== state.requestGen) return;
+            state.retryCount = 0;
 
             if (typeof data.total === 'number') {
                 state.total = data.total;
@@ -647,7 +717,8 @@
             const frag = document.createDocumentFragment();
             const startIndex = state.items.length;
 
-            newItems.forEach((item, i) => {
+            // Uploads during scrolling shift the offsets, the same item may come twice
+            newItems.filter((item) => !state.tileMap.has(item.id)).forEach((item, i) => {
                 state.items.push(item);
                 const tile = createTile(item, startIndex + i);
                 state.tileMap.set(item.id, tile);
@@ -667,11 +738,18 @@
 
             state.loading = false;
             enqueueThumbs(newItems, gen, signal);
-            requestAnimationFrame(ensureViewportFilled);
+            queueLoadCheck();
         } catch (err) {
-            if ((err && err.name === 'AbortError') || gen !== state.requestGen) return;
+            if (gen !== state.requestGen) return;
             state.loading = false;
             statusEl.textContent = `${T.loadError}${err.message}`;
+            // Network hiccup or restart: go on by itself after 1, 2, 4... at most 30 seconds
+            const delay = Math.min(30000, 1000 * 2 ** state.retryCount);
+            state.retryCount += 1;
+            state.retryAt = Date.now() + delay;
+            setTimeout(() => {
+                if (gen === state.requestGen) loadMoreIfNeeded();
+            }, delay + 20);
         }
     }
 
@@ -694,6 +772,7 @@
         const item = state.items[idx];
         if (!item || item.isVideo) return;
         const pre = new Image();
+        if ('fetchPriority' in pre) pre.fetchPriority = 'low';
         pre.src = item.viewUrl || getMediaUrl(item);
     }
 
@@ -825,9 +904,19 @@
             nativeMode: false,
             destroyed: false,
             fallbackTried: false,
+            nativeTried: false,
+            pendingSeek: null,
         };
 
         const isAlive = () => !pState.destroyed && state.lbIndex === currentIndex && !lb.hidden;
+
+        // Rapid seeks (held J/L, repeated clicks) collapse into one new stream
+        let seekTimer = null;
+        let lastSeekAt = -Infinity;
+        const cancelPendingSeek = () => {
+            clearTimeout(seekTimer);
+            pState.pendingSeek = null;
+        };
 
         let idleTimer = null;
         let ctrlHovered = false;
@@ -864,6 +953,7 @@
         qSelect.addEventListener('blur', scheduleIdleHide);
 
         const currentTimeTotal = () => {
+            if (pState.pendingSeek !== null) return pState.pendingSeek;
             const base = pState.nativeMode ? 0 : pState.seekOffset;
             return Math.max(0, Math.min(pState.duration || Infinity, base + (video.currentTime || 0)));
         };
@@ -891,10 +981,12 @@
             if (!isAlive()) return;
             pState.currentQ = String(q);
             pState.fallbackTried = false;
+            cancelPendingSeek();
             spinner.hidden = false;
 
             if (q === 'orig') {
                 pState.nativeMode = true;
+                pState.nativeTried = true;
                 pState.seekOffset = 0;
                 const nativeUrl = getMediaUrl(item);
                 const onMeta = () => {
@@ -926,6 +1018,7 @@
         const fallbackToVaapiOrig = (ss) => {
             if (!isAlive() || pState.fallbackTried || !item.videoStreamUrl) return;
             pState.fallbackTried = true;
+            cancelPendingSeek();
             pState.nativeMode = false;
             pState.seekOffset = Math.max(0, ss || 0);
             spinner.hidden = false;
@@ -933,6 +1026,16 @@
             video.load();
             video.play().catch(() => {});
             showToast(T.vaapiSwitched);
+        };
+
+        const commitSeek = () => {
+            if (!isAlive()) return;
+            pState.seekOffset = pState.pendingSeek;
+            cancelPendingSeek();
+            lastSeekAt = performance.now();
+            video.src = streamUrlFor(pState.currentQ, pState.seekOffset);
+            video.load();
+            video.play().catch(() => {});
         };
 
         const seekTo = (targetSec) => {
@@ -943,12 +1046,12 @@
                 try { video.currentTime = clamped; } catch (_) {}
                 updateTimeUI();
             } else {
-                pState.seekOffset = clamped;
+                cancelPendingSeek();
+                pState.pendingSeek = clamped;
                 spinner.hidden = false;
-                video.src = streamUrlFor(pState.currentQ, clamped);
-                video.load();
-                video.play().catch(() => {});
                 updateTimeUI();
+                if (performance.now() - lastSeekAt > 500) commitSeek();
+                else seekTimer = setTimeout(commitSeek, 200);
             }
         };
 
@@ -988,8 +1091,13 @@
         video.addEventListener('waiting', () => { spinner.hidden = false; });
         video.addEventListener('timeupdate', updateTimeUI);
         video.addEventListener('error', () => {
+            const at = currentTimeTotal();
             if (pState.nativeMode) {
-                fallbackToVaapiOrig(currentTimeTotal());
+                fallbackToVaapiOrig(at);
+            } else if (!pState.nativeTried) {
+                // Transcoder unavailable or signed URL expired: play the original file
+                qSelect.value = 'orig';
+                startStream('orig', at);
             } else {
                 spinner.hidden = true;
             }
@@ -1034,8 +1142,9 @@
         });
 
         qSelect.addEventListener('change', () => {
-            const cur = currentTimeTotal();
-            startStream(qSelect.value, cur);
+            qSelect.blur();
+            pState.nativeTried = false;
+            startStream(qSelect.value, currentTimeTotal());
         });
 
         const populateQualities = (info) => {
@@ -1092,6 +1201,7 @@
             destroy: () => {
                 pState.destroyed = true;
                 clearTimeout(idleTimer);
+                cancelPendingSeek();
                 try { video.pause(); } catch (_) {}
                 video.removeAttribute('src');
                 try { video.load(); } catch (_) {}
@@ -1161,6 +1271,7 @@
             const reveal = () => {
                 if (state.lbIndex !== currentIndex || lb.hidden) return;
                 hi.classList.add('ready');
+                preloadAround(currentIndex);
                 if (low) {
                     setTimeout(() => {
                         if (low && low.parentNode) low.parentNode.removeChild(low);
@@ -1183,6 +1294,7 @@
             if (hi.complete && hi.naturalWidth > 0) {
                 hi.classList.add('ready');
                 if (low && low.parentNode) low.parentNode.removeChild(low);
+                preloadAround(currentIndex);
             } else if (typeof hi.decode === 'function') {
                 hi.decode().then(reveal).catch(() => {
                     hi.addEventListener('load', reveal, { once: true });
@@ -1195,14 +1307,15 @@
         lbPrev.disabled = findVisibleIndex(state.lbIndex, -1) < 0;
         lbNext.disabled = findVisibleIndex(state.lbIndex, 1) < 0 && !state.hasMore;
 
-        const nextVis = findVisibleIndex(state.lbIndex, 1);
-        const prevVis = findVisibleIndex(state.lbIndex, -1);
-        if (nextVis >= 0) {
-            preloadNeighbor(nextVis);
-            const next2 = findVisibleIndex(nextVis, 1);
-            if (next2 >= 0) preloadNeighbor(next2);
-        }
-        if (prevVis >= 0) preloadNeighbor(prevVis);
+        // Neighbours must not compete with the picture on screen; images trigger this when shown
+        if (item.isVideo) setTimeout(() => preloadAround(currentIndex), 800);
+    }
+
+    function preloadAround(index) {
+        if (state.lbIndex !== index || lb.hidden) return;
+        const next = findVisibleIndex(index, 1);
+        const next2 = next >= 0 ? findVisibleIndex(next, 1) : -1;
+        [next, findVisibleIndex(index, -1), next2].forEach(preloadNeighbor);
     }
 
     function openLightbox(index) {
@@ -1252,7 +1365,7 @@
         if (persist) {
             try { localStorage.setItem(TILE_SIZE_KEY, valid); } catch (_) {}
         }
-        requestAnimationFrame(ensureViewportFilled);
+        queueLoadCheck();
     }
 
     sizeBtns.forEach((btn) => {
@@ -1344,25 +1457,29 @@
     });
 
     lb.addEventListener('touchstart', (e) => {
-        if (e.touches && e.touches.length === 1) {
-            touchStartX = e.touches[0].clientX;
-        }
+        // Sliders and buttons keep their own gestures; a second finger means pinch zoom
+        const onControls = e.target.closest && e.target.closest('.mosaic-vctrl, .mosaic-lb-top, .mosaic-lb-sharebar');
+        touchStart = e.touches.length === 1 && !onControls
+            ? { x: e.touches[0].clientX, y: e.touches[0].clientY }
+            : null;
     }, { passive: true });
-
     lb.addEventListener('touchend', (e) => {
-        if (touchStartX === null || !e.changedTouches || !e.changedTouches.length) return;
-        const dx = e.changedTouches[0].clientX - touchStartX;
-        touchStartX = null;
-        if (Math.abs(dx) > 55) {
-            stepLightbox(dx < 0 ? 1 : -1);
-        }
+        const start = touchStart;
+        touchStart = null;
+        if (!start || !e.changedTouches.length) return;
+        const dx = e.changedTouches[0].clientX - start.x;
+        const dy = e.changedTouches[0].clientY - start.y;
+        if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.5) stepLightbox(dx < 0 ? 1 : -1);
     }, { passive: true });
 
     document.addEventListener('keydown', (e) => {
         if (lb.hidden) return;
         if (e.key === 'Escape') {
             closeLightbox();
-        } else if (e.key === 'ArrowRight') {
+            return;
+        }
+        if (isShortcutBlocked(e)) return;
+        if (e.key === 'ArrowRight') {
             stepLightbox(1);
         } else if (e.key === 'ArrowLeft') {
             stepLightbox(-1);
@@ -1385,15 +1502,9 @@
         }
     });
 
-    // Infinite scroll
-    if ('IntersectionObserver' in window) {
-        const obs = new IntersectionObserver((entries) => {
-            if (entries.some((e) => e.isIntersecting) && !state.loading && state.hasMore) {
-                loadMore(false);
-            }
-        }, { rootMargin: '1400px' });
-        obs.observe(sentinel);
-    }
+    // Infinite scroll (scroll events do not bubble, capture sees them from any scroll container)
+    document.addEventListener('scroll', queueLoadCheck, { passive: true, capture: true });
+    window.addEventListener('resize', queueLoadCheck, { passive: true });
 
     // Immediate load on page open
     loadMore(true);

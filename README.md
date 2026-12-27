@@ -1,145 +1,224 @@
-# Nextcloud Mosaic (`mosaic` + `mosaic-thumbd`)
+# Nextcloud Mosaic
 
-A fast, zero-config mosaic photo & video gallery for **Nextcloud 34–35**, backed by a tiny static pure-Rust daemon (**`mosaic-thumbd`**).
+A fast mosaic photo and video gallery for **Nextcloud 34–35**. It has two parts:
 
-No external library setup, no Docker stack, no disk-hungry preview generation — open **Mosaic** in Nextcloud and instantly browse every photo and video on your server (newest first).
+- **`mosaic`** – the Nextcloud app: timeline, viewer, sharing, Files integration
+- **`mosaic-thumbd`** – a small static Rust daemon that makes thumbnails, viewer images and video streams
+
+Open **Mosaic** and every photo and video in your storage is there, newest first. There are no libraries to configure, no Docker stack, and no previews written to disk.
+
+**Contents:** [Features](#features) · [Architecture](#architecture) · [Performance](#performance) · [Requirements](#requirements) · [Installation](#installation) · [Upgrading](#upgrading) · [Configuration](#configuration) · [Keyboard shortcuts](#keyboard-shortcuts) · [Security notes](#security-notes) · [License](#license)
 
 ## Features
 
-- **Zero-config all-media timeline**: instantly shows all images and videos across your Nextcloud storage, newest first (toggleable to *upload date*), with live filename/folder search, `All / Photos / Videos` filter, and `S / M / L` tile sizes (saved per browser).
-- **Ultra-fast Rust daemon (`mosaic-thumbd`)**:
-  - Zero-copy EXIF APP1 embedded thumbnail extraction (reads only the first 128 KB).
-  - SIMD resizing (`fast_image_resize`) + optional `libvips` JSON-stdin support (HEIC/HEIF/UHDR/ICC/EXIF).
-  - Bounded RAM LRU cache (`400 MB` default, zero SSD wear).
-  - **Singleflight** request deduplication + non-blocking `POST /prewarm` with next-page lookahead.
-  - Direct **HMAC-SHA256 signed URLs** proxied straight through Apache/Nginx — bypasses PHP-FPM and base64 overhead completely.
-- **Smooth 2-layer cross-fade image viewer (`2560px`)**: opens with the cached thumbnail immediately (`0 ms`), then cross-fades cleanly into a crisp screen-sized `2560px` JPEG (original file preserved for downloads and 1:1 zoom).
-- **YouTube-style Intel VA-API video player**:
-  - Defaults to **`480p`** for instant startup, with dynamic quality selector (`480p / 720p / 1080p / 1440p / Original`) capped to each video's actual resolution.
-  - Handles portrait phone rotation accurately (`scale_vaapi` + `transpose_vaapi`).
-  - Seek anywhere on the timeline (`?ss=&q=`) with hover timestamp preview, 1-second GOP (`-g 30 -bf 0 -flush_packets 1`), zero orphan `ffmpeg` processes on close/step.
-  - Auto-hides controls and cursor after **2 seconds** of mouse inactivity.
-  - Automatic fallback when a browser cannot play HEVC/H.265 natively.
-- **Nextcloud Files integration**:
-  - Pins a permanent **Mosaic** shortcut button into Nextcloud's top header bar.
-  - Automatically replaces the built-in viewer for images/videos inside **Nextcloud Files** (while leaving PDF/text viewers untouched).
-  - **Preserves Nextcloud Files' active sort order** when stepping left/right through a folder.
-- **Privacy blur / hide mode**:
-  - Hover eye icon (`👁` / `🙈`) flags any photo or video per user in Nextcloud's database (`oc_preferences`, synced across devices).
-  - Top-bar toggle (`Hidden: off/on`) always resets to **OFF** on every page load, view click, and back/forward navigation.
-  - Flagged items are blurred, non-clickable, and automatically skipped when stepping in the lightbox while `Hidden` is OFF.
-- **Automatic language detection (`hu` / `en`)**: automatically displays Hungarian when Nextcloud (or visitor `Accept-Language` on public shares) is set to Hungarian, and English for every other language.
-- **Standalone public share viewer (`/apps/mosaic/s/{token}`)**:
-  - One-click **Public Share** button creates or reuses a Nextcloud link share and copies `/apps/mosaic/s/{token}` to clipboard.
-  - Opens without login in the same dark fullscreen UI with OpenGraph (`og:image`) previews, centered Play icon + poster, YouTube-style quality/seek controls, and HTTP `206` Range streaming for downloads/raw playback.
+### Timeline
+
+- All images and videos in one endless grid, sorted by file date or by upload date
+- Case-insensitive filename and folder search
+- `All / Photos / Videos` filter and `S / M / L` tile sizes
+- Keeps loading during fast scrolling, and retries by itself after a network error
+
+### Image viewer
+
+- Opens instantly with the cached thumbnail, then cross-fades to a sharp 2560px JPEG
+- The original file stays available for download
+- HEIC and AVIF support, and very large images (tested up to 192 MP)
+
+### Video player
+
+- Starts at `480p`, with `720p / 1080p / 1440p / Original` offered up to the video's own resolution
+- Hardware transcoding on Intel GPUs (VA-API), including rotated phone videos
+- Seek anywhere on the timeline, with a timestamp preview on hover
+- Switches to transcoding when the browser cannot play the original, for example HEVC
+
+### Nextcloud Files integration
+
+- Adds a **Mosaic** button to the top bar
+- Replaces the built-in viewer for images and videos; PDF and text files still open as before
+- Stepping through a folder follows the sort order used in Files
+
+### Hidden items
+
+- Flag any photo or video with the eye icon (👁 / 🙈). The list is stored per user and synced across devices
+- Flagged items are blurred in Mosaic and in the Files list, grid view and recommendations
+- They are skipped when stepping, and open only when clicked directly
+- The `Hidden` switch in the toolbar reveals them, and turns itself off again on every page load
+
+### Public sharing
+
+- One click creates or reuses a Nextcloud link share and copies the `/apps/mosaic/s/{token}` address
+- Visitors get the same dark viewer without logging in, with link previews (OpenGraph) and resumable downloads
+- Clicking a photo there zooms into the original file
+
+### Language
+
+- Hungarian if Nextcloud or the visitor's browser is set to Hungarian, otherwise English
 
 ## Architecture
 
 ```
-Browser (HTTP/2)
-  ├── /apps/mosaic/*            ──▶ Nextcloud (PHP-FPM)  [UI, auth, filecache query, HMAC signing, sharing]
-  ├── /mosaic-thumb/<b64>/<sig> ──▶ Apache/Nginx ProxyPass ──▶ mosaic-thumbd (Rust :47799)  [280px RAM cache]
-  ├── /mosaic-img/<b64>/<sig>   ──▶ Apache/Nginx ProxyPass ──▶ mosaic-thumbd (Rust :47799)  [2560px RAM cache]
-  ├── /mosaic-video-info/...    ──▶ Apache/Nginx ProxyPass ──▶ mosaic-thumbd (Rust :47799)  [ffprobe cache]
-  └── /mosaic-video/...?ss=&q=  ──▶ Apache/Nginx ProxyPass ──▶ mosaic-thumbd (Rust :47799)  [Intel VA-API ffmpeg]
+Browser
+  ├── /apps/mosaic/*        → Nextcloud (PHP-FPM)   UI, login, file list, URL signing, sharing
+  │
+  └── through the Apache/Nginx proxy, without PHP:
+      ├── /mosaic-thumb/*       → mosaic-thumbd     grid thumbnails (280px, RAM cache)
+      ├── /mosaic-img/*         → mosaic-thumbd     viewer images (2560px, RAM cache)
+      ├── /mosaic-video-info/*  → mosaic-thumbd     video metadata (ffprobe)
+      └── /mosaic-video/*       → mosaic-thumbd     video streams (ffmpeg, VA-API)
 ```
 
-## Real-World Benchmarks (Intel i5-7500T, 4 cores, 8 GB RAM)
+How the daemon stays fast and stable:
 
-| Operation | Result |
+- **Signed URLs:** Nextcloud signs each media URL with HMAC-SHA256, so images are served without touching PHP. URLs stay the same for 12 hours, which keeps the browser cache useful.
+- **Cheap decoding:** it uses the thumbnail embedded in the photo when there is one, scales large JPEGs while decoding, and resizes with SIMD.
+- **Priorities:** cached images are never blocked by running decodes, visible items overtake prefetching, and identical requests share one job.
+- **Limits:** the cache and parallel decodes each have a fixed RAM budget, and a broken file cannot take the daemon down.
+- **Fallback:** if the daemon cannot decode a file, the request goes to Nextcloud's own preview.
+
+## Performance
+
+Measured on a home server: Intel i5-7500T (4 cores), 8 GB RAM, about 12,500 media files.
+
+| Operation | Time |
 |---|---|
-| 60 thumbnails batch (cold / warm RAM) | `624 ms` / `3.9 ms` |
-| Direct signed JPEG via Apache (`280px`, 0 PHP) | `1.48 ms` (cold) |
-| Video frame thumb (nplayer-style `-skip_frame nokey`) | `318 ms` (cold) / `0.56 ms` (warm) |
-| `6.34 MB` photo → `2560px` viewer JPEG | `1.22 MB` (`5.3×` smaller), `310 ms` cold / `42 ms` warm |
-| `4K` rotated HEVC → `480×854` H.264 (zero-copy VA-API) | `983 ms` (`4.8×` realtime, low CPU) |
-| `4K` rotated HEVC → `1080×1920` H.264 (seek `ss=12.5`) | `566 ms` |
+| Grid thumbnail through Apache, cached | `0.3 ms` |
+| Viewer image (2560px), first request / cached | `340 ms` / `2 ms` |
+| Timeline page of 72 items | `110 ms` |
+| Folder with 1,530 media files | `65 ms` |
+| Video stream, first byte after seeking (VA-API) | `370–660 ms` |
+| Video thumbnail, first request / cached ¹ | `318 ms` / `0.56 ms` |
+| 60 thumbnails in one batch, first request / cached ¹ | `624 ms` / `3.9 ms` |
+
+¹ Measured with version 1.0.
 
 ## Requirements
 
-- **Nextcloud** 34–35, **PHP** 8.3+ (`exif`, `curl`, `imagick` optional for HEIC raw fallback)
-- **Apache2** (`mod_proxy`, `mod_proxy_http`, `mod_headers`, `mod_rewrite`) or **Nginx**
-- **`ffmpeg`** + **`ffprobe`**
-- For Intel iGPU hardware video transcoding (Ubuntu/Debian):
-  ```bash
-  sudo apt install intel-media-va-driver-non-free
-  ```
-  Ensure the web server user belongs to the `render` and `video` groups:
-  ```bash
-  sudo usermod -aG render,video www-data
-  ```
-- **Rust toolchain** (only needed on your build machine — cross-compiling a static `musl` binary lets you drop it onto any Linux server regardless of glibc version).
+- **Nextcloud** 34–35 with **PHP** 8.3+ (`curl`, `exif`, `sodium`; `imagick` is optional, for HEIC fallback)
+- **Apache** (`proxy`, `proxy_http`, `headers`, `rewrite` modules) or **Nginx**
+- **`ffmpeg`** and **`ffprobe`**
+- **Rust toolchain**, only on the machine where you build the daemon
 
-## Build `mosaic-thumbd` (Static Release Binary)
+For Intel hardware transcoding on Ubuntu/Debian, install the driver:
+
+```bash
+sudo apt install intel-media-va-driver-non-free
+```
+
+The daemon also needs the `render` and `video` groups. The installer's systemd service already sets them.
+
+## Installation
+
+### 1. Build the daemon
+
+The result is a static binary of about 5 MB that runs on any x86-64 Linux server, whatever its glibc version.
 
 ```bash
 cd mosaic-thumbd
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
+cd ..
 ```
 
-Output: `mosaic-thumbd/target/x86_64-unknown-linux-musl/release/mosaic-thumbd` (~5 MB, statically linked).
+### 2. Run the installer on the server
 
-## Install on Your Server
+Copy the repository to the server, including the built binary, then run:
 
-1. Copy the repository (or just the prebuilt binary + `nextcloud-app/` + `deploy/` + `install.sh`) to the server.
-2. Run the installer:
-   ```bash
-   sudo ./install.sh \
-     --nextcloud-dir /var/www/nextcloud \
-     --data-dir /var/www/nextcloud/data \
-     --php php
-   ```
-   *(Optional: pass `--vips-bin /path/to/vips-amd64` if you have a static `vips-preview` JSON CLI binary for extra-fast HEIC/UHDR handling.)*
-3. Add the reverse-proxy snippet to your web server:
-   - Apache2: [`deploy/apache-vhost.conf`](deploy/apache-vhost.conf)
-   - Nginx: [`deploy/nginx-location.conf`](deploy/nginx-location.conf)
-4. Test and reload:
-   ```bash
-   sudo apache2ctl configtest && sudo systemctl reload apache2
-   # or: sudo nginx -t && sudo systemctl reload nginx
-   ```
-5. Verify the daemon:
-   ```bash
-   curl http://127.0.0.1:47799/health
-   ```
+```bash
+sudo ./install.sh \
+  --nextcloud-dir /var/www/nextcloud \
+  --data-dir /var/www/nextcloud/data
+```
 
-## Optional Nextcloud `config.php` Keys
+It creates the signing secret, installs the daemon as a systemd service, then installs and enables the app. Common extra options:
 
-Defaults work out of the box. Override only if you changed the daemon port or secret path:
+| Option | Purpose |
+|---|---|
+| `--binary PATH` | Use a binary from another location |
+| `--php BIN` | PHP command to use for `occ` |
+| `--web-user USER`, `--web-group GROUP` | If the web server does not run as `www-data` |
+| `--vips-bin PATH` | Static `vips-preview` binary for faster HEIC and UltraHDR handling |
+
+`./install.sh --help` lists all of them.
+
+### 3. Set up the reverse proxy
+
+Add the matching snippet to your Nextcloud site:
+
+- Apache: [`deploy/apache-vhost.conf`](deploy/apache-vhost.conf)
+- Nginx: [`deploy/nginx-location.conf`](deploy/nginx-location.conf)
+
+Then test and reload the web server:
+
+```bash
+# Apache
+sudo apache2ctl configtest && sudo systemctl reload apache2
+
+# Nginx
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+### 4. Check the daemon
+
+```bash
+curl http://127.0.0.1:47799/health
+```
+
+## Upgrading
+
+Build the new daemon and run `install.sh` again with the same options. Always update the app and the daemon together, because the URL format can change between versions.
+
+The installer **replaces** the `apps/mosaic` directory, so back up any local changes first. If the app version changed, it also runs `occ upgrade`, which puts Nextcloud into maintenance mode for a short time.
+
+Reload any open Mosaic or Files tabs afterwards.
+
+## Configuration
+
+### Nextcloud (`config.php`)
+
+Only needed if you changed the daemon address or the secret path. The installer sets these for you when you use `--bind` or `--secret-file`.
 
 ```php
 'mosaic.thumbd_url' => 'http://127.0.0.1:47799',
 'mosaic.secret_file' => '/etc/mosaic-thumbd.secret',
 ```
 
-## Keyboard Shortcuts (Lightbox & Public Share)
+### Daemon (`mosaic-thumbd`)
 
-| Key | Action |
-|---|---|
-| `←` / `→` | Previous / next photo or video |
-| `Esc` | Close lightbox |
-| `S` | Create / copy public share link |
-| `Space` / `K` | Play / pause video |
-| `J` / `L` | Seek `-5s` / `+5s` |
-| `M` | Mute / unmute |
-| `F` | Toggle fullscreen |
+| Option | Default | Purpose |
+|---|---|---|
+| `--bind` | `127.0.0.1:47799` | Listening address |
+| `--root` | `/var/www/nextcloud/data` | Data directory; nothing outside it is served |
+| `--secret-file` | – | Shared HMAC secret |
+| `--cache-mb` | `400` | RAM cache size (MB) |
+| `--decode-mb` | `512` | RAM shared by parallel image decodes (MB) |
+| `--threads` | `8` | Image worker threads |
+| `--thumb-size` | `280` | Longest side of grid thumbnails (px) |
+| `--quality` | `66` | JPEG quality of grid thumbnails |
+| `--vaapi-device` | `/dev/dri/renderD128` | GPU used for transcoding |
+| `--ffmpeg` | `/usr/bin/ffmpeg` | `ffmpeg` path |
+| `--ffprobe` | `/usr/bin/ffprobe` | `ffprobe` path |
+| `--vips-bin` | – | Optional `vips-preview` binary |
 
-## CLI Options for `mosaic-thumbd`
+The systemd service caps the daemon's memory, including `ffmpeg`, at `cache + decode + 768` MB.
 
-```
---bind 127.0.0.1:47799          Bind address
---root /var/www/nextcloud/data  Canonical root directory (path-traversal guard)
---secret-file PATH              Path to shared HMAC-SHA256 secret file
---vaapi-device /dev/dri/renderD128
---ffmpeg /usr/bin/ffmpeg
---ffprobe /usr/bin/ffprobe
---vips-bin PATH                 Optional static vips-preview binary
---cache-mb 400                  Bounded RAM LRU cache size in MB
---threads 8                     Rayon worker thread count
---thumb-size 280                Grid thumbnail max dimension (px)
---quality 66                    Grid thumbnail JPEG quality
-```
+## Keyboard shortcuts
+
+| Key | Action | Public share page |
+|---|---|:---:|
+| `←` / `→` | Previous / next item | |
+| `Esc` | Close the viewer | |
+| `S` | Create and copy a public link | |
+| `Space` / `K` | Play / pause | ✓ |
+| `J` / `L` | Back / forward 5 seconds | ✓ |
+| `M` | Mute / unmute | ✓ |
+| `F` | Fullscreen | ✓ |
+
+## Security notes
+
+- **Hiding is not access control.** It only blurs previews. File names stay visible, files can still be downloaded, and other apps show them normally.
+- **Media URLs work without a login until they expire:** 24–36 hours for your own, 1–2 hours on public share pages. After you delete a share, media URLs already handed out keep working until then.
+- **Public share pages do not reveal** your username or folder structure in media URLs.
+- **Keep the daemon on `127.0.0.1`** and let the web server proxy to it.
 
 ## License
 

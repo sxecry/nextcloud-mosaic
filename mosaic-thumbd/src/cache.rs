@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 pub type CacheKey = (u64, i64, u32); // (file_id, mtime, variant_width: 0 = grid thumb)
 
@@ -129,85 +129,36 @@ impl RamCache {
     }
 }
 
-type FlightSlot = Arc<(Mutex<Option<Option<Arc<Vec<u8>>>>>, Condvar)>;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-struct FlightGuard<'a> {
-    map: &'a Mutex<HashMap<CacheKey, FlightSlot>>,
-    key: CacheKey,
-    slot: FlightSlot,
-    finished: bool,
-}
-
-impl Drop for FlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let (lock, cvar) = &*self.slot;
-            if let Ok(mut res) = lock.lock() {
-                if res.is_none() {
-                    *res = Some(None);
-                }
-                cvar.notify_all();
-            }
-        }
-        if let Ok(mut guard) = self.map.lock() {
-            guard.remove(&self.key);
-        }
-    }
-}
-
-pub struct Singleflight {
-    map: Mutex<HashMap<CacheKey, FlightSlot>>,
-}
-
-impl Singleflight {
-    pub fn new() -> Self {
-        Self {
-            map: Mutex::new(HashMap::new()),
-        }
+    fn val(n: usize) -> Arc<Vec<u8>> {
+        Arc::new(vec![0; n])
     }
 
-    /// Deduplicates concurrent image decodes for the same (file_id, mtime, variant).
-    pub fn run<F>(&self, key: CacheKey, work: F) -> Option<Arc<Vec<u8>>>
-    where
-        F: FnOnce() -> Option<Arc<Vec<u8>>>,
-    {
-        let (slot, is_leader) = {
-            let mut guard = self.map.lock().unwrap();
-            if let Some(existing) = guard.get(&key) {
-                (existing.clone(), false)
-            } else {
-                let s = Arc::new((Mutex::new(None), Condvar::new()));
-                guard.insert(key, s.clone());
-                (s, true)
-            }
-        };
-
-        if !is_leader {
-            let (lock, cvar) = &*slot;
-            let mut res = lock.lock().unwrap();
-            while res.is_none() {
-                res = cvar.wait(res).unwrap();
-            }
-            return res.clone().unwrap_or(None);
+    #[test]
+    fn evicts_least_recently_used_first() {
+        let mut p = LruPool::new(30);
+        for id in 1..=3 {
+            p.insert((id, 0, 0), val(10));
         }
+        assert!(p.get((1, 0, 0)).is_some());
+        p.insert((4, 0, 0), val(10));
+        assert!(p.get((2, 0, 0)).is_none());
+        assert!(p.get((1, 0, 0)).is_some());
+        assert_eq!(p.stats(), (3, 30));
+    }
 
-        let mut guard = FlightGuard {
-            map: &self.map,
-            key,
-            slot: slot.clone(),
-            finished: false,
-        };
-
-        let result = work();
-
-        {
-            let (lock, cvar) = &*slot;
-            let mut res = lock.lock().unwrap();
-            *res = Some(result.clone());
-            cvar.notify_all();
+    #[test]
+    fn replacing_and_compacting_keeps_the_byte_count() {
+        let mut p = LruPool::new(100);
+        p.insert((1, 0, 0), val(10));
+        p.insert((1, 0, 0), val(20));
+        for _ in 0..5000 {
+            p.get((1, 0, 0));
         }
-        guard.finished = true;
-
-        result
+        assert!(p.order.len() <= 1030);
+        assert_eq!(p.stats(), (1, 20));
     }
 }

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace OCA\Mosaic\Controller;
 
 use OCA\Mosaic\AppInfo\Application;
+use OCA\Mosaic\Service\HiddenFiles;
+use OCA\Mosaic\Service\UrlSigner;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
@@ -33,68 +35,45 @@ final class ApiController extends Controller
     private const VIEW_MAX_SIZE = 2048;
     private const VIEW_QUALITY = 88;
     private const MAX_BATCH_THUMBS = 80;
-    private const THUMBD_SECRET_FILE = '/etc/mosaic-thumbd.secret';
     private const LOOKAHEAD_COUNT = 48;
     private const CONVERT_MIMES = ['image/heic', 'image/heif', 'image/tiff'];
-
-    private ?string $hmacSecretCache = null;
 
     private function getThumbdBaseUrl(): string
     {
         return rtrim((string) $this->config->getSystemValue('mosaic.thumbd_url', 'http://127.0.0.1:47799'), '/');
     }
 
-    private function getHmacSecret(): string
+    /**
+     * Cheap liveness check, so a stopped daemon never breaks the previews of the Files app.
+     */
+    private function isThumbdReachable(): bool
     {
-        if ($this->hmacSecretCache !== null) {
-            return $this->hmacSecretCache;
+        $parts = parse_url($this->getThumbdBaseUrl());
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return false;
         }
-        $secretFile = (string) $this->config->getSystemValue('mosaic.secret_file', self::THUMBD_SECRET_FILE);
-        $raw = @file_get_contents($secretFile);
-        $this->hmacSecretCache = is_string($raw) ? trim($raw) : '';
-        return $this->hmacSecretCache;
-    }
-
-    private function buildSignedPath(string $prefix, int $id, int $mtime, string $uid, string $fcPath, string $mime): ?string
-    {
-        $secret = $this->getHmacSecret();
-        if ($secret === '') {
-            return null;
+        $sock = @stream_socket_client('tcp://' . $parts['host'] . ':' . ($parts['port'] ?? 80), $errno, $errstr, 0.2);
+        if ($sock === false) {
+            return false;
         }
-        $payload = json_encode([
-            'i' => $id,
-            'm' => $mtime,
-            'p' => $uid . '/' . $fcPath,
-            't' => $mime,
-            'e' => time() + 86400,
-        ], JSON_UNESCAPED_SLASHES);
-        if (!is_string($payload)) {
-            return null;
-        }
-        $b64 = rtrim(strtr(base64_encode($payload), '+/', '-_'), '=');
-        $sig = hash_hmac('sha256', $b64, $secret);
-        return $prefix . $b64 . '/' . $sig;
+        fclose($sock);
+        return true;
     }
 
-    private function buildSignedThumbUrl(int $id, int $mtime, string $uid, string $fcPath, string $mime): ?string
+    /**
+     * @return array{thumbUrl: ?string, viewUrl: ?string, videoStreamUrl: ?string, videoInfoUrl: ?string}
+     */
+    private function buildMediaUrls(int $id, int $mtime, string $uid, string $fcPath, string $mime): array
     {
-        return $this->buildSignedPath('/mosaic-thumb/', $id, $mtime, $uid, $fcPath, $mime);
-    }
-
-    private function buildSignedVideoUrl(int $id, int $mtime, string $uid, string $fcPath, string $mime): ?string
-    {
-        return $this->buildSignedPath('/mosaic-video/', $id, $mtime, $uid, $fcPath, $mime);
-    }
-
-    private function buildSignedVideoInfoUrl(int $id, int $mtime, string $uid, string $fcPath, string $mime): ?string
-    {
-        return $this->buildSignedPath('/mosaic-video-info/', $id, $mtime, $uid, $fcPath, $mime);
-    }
-
-    private function buildSignedViewUrl(int $id, int $mtime, string $uid, string $fcPath, string $mime): ?string
-    {
-        $p = $this->buildSignedPath('/mosaic-img/', $id, $mtime, $uid, $fcPath, $mime);
-        return $p !== null ? $p . '?w=2560' : null;
+        $token = $this->urlSigner->userToken($id, $mtime, $uid . '/' . $fcPath, $mime);
+        $isVideo = str_starts_with($mime, 'video/');
+        $hasView = !$isVideo && $mime !== 'image/gif';
+        return [
+            'thumbUrl' => $token !== null ? '/mosaic-thumb/' . $token : null,
+            'viewUrl' => $token !== null && $hasView ? '/mosaic-img/' . $token . '?w=2560' : null,
+            'videoStreamUrl' => $token !== null && $isVideo ? '/mosaic-video/' . $token : null,
+            'videoInfoUrl' => $token !== null && $isVideo ? '/mosaic-video-info/' . $token : null,
+        ];
     }
 
     public function __construct(
@@ -105,6 +84,8 @@ final class ApiController extends Controller
         private readonly IShareManager $shareManager,
         private readonly IURLGenerator $urlGenerator,
         private readonly IConfig $config,
+        private readonly UrlSigner $urlSigner,
+        private readonly HiddenFiles $hiddenFiles,
     ) {
         parent::__construct(Application::APP_ID, $request);
     }
@@ -112,36 +93,6 @@ final class ApiController extends Controller
     private function getUid(): ?string
     {
         return $this->userSession->getUser()?->getUID();
-    }
-
-    /**
-     * @return array<int, true>
-     */
-    private function getHiddenMap(string $uid): array
-    {
-        $raw = (string) $this->config->getUserValue($uid, Application::APP_ID, 'hidden_ids', '[]');
-        $arr = json_decode($raw, true);
-        if (!is_array($arr)) {
-            return [];
-        }
-        $map = [];
-        foreach ($arr as $v) {
-            $id = (int) $v;
-            if ($id > 0) {
-                $map[$id] = true;
-            }
-        }
-        return $map;
-    }
-
-    /**
-     * @param array<int, true> $map
-     */
-    private function saveHiddenMap(string $uid, array $map): void
-    {
-        $ids = array_keys($map);
-        sort($ids);
-        $this->config->setUserValue($uid, Application::APP_ID, 'hidden_ids', json_encode($ids));
     }
 
     private function getStorageNumericId(string $uid): ?int
@@ -375,8 +326,9 @@ final class ApiController extends Controller
             }
 
             if ($q !== '') {
-                $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], mb_strtolower($q));
-                $qb->andWhere($qb->expr()->like('fc.path', $qb->createNamedParameter('%' . $escaped . '%')));
+                // Anchored after "files/", otherwise every row would match "file"
+                $pattern = 'files/%' . $this->db->escapeLikeParameter($q) . '%';
+                $qb->andWhere($qb->expr()->iLike('fc.path', $qb->createNamedParameter($pattern)));
             }
         };
 
@@ -397,7 +349,10 @@ final class ApiController extends Controller
         $applyFilters($qb);
 
         if ($sort === 'uploaded') {
-            $qb->orderBy('fc.storage_mtime', 'DESC')
+            // storage_mtime is the preserved modification time; the real upload time is only known
+            // for files that arrived through WebDAV
+            $qb->leftJoin('fc', 'filecache_extended', 'fe', $qb->expr()->eq('fe.fileid', 'fc.fileid'))
+                ->orderBy($qb->createFunction('COALESCE(NULLIF(fe.upload_time, 0), fc.storage_mtime)'), 'DESC')
                 ->addOrderBy('fc.fileid', 'DESC');
         } else {
             $qb->orderBy('fc.mtime', 'DESC')
@@ -479,7 +434,7 @@ final class ApiController extends Controller
             }
         }
 
-        $hiddenMap = $this->getHiddenMap($uid);
+        $hiddenMap = $this->hiddenFiles->get($uid);
         $items = [];
         foreach ($rows as $row) {
             $id = (int) $row['fileid'];
@@ -503,10 +458,7 @@ final class ApiController extends Controller
                 'size' => (int) $row['size'],
                 'mtime' => $mtime,
                 'hidden' => isset($hiddenMap[$id]),
-                'thumbUrl' => $this->buildSignedThumbUrl($id, $mtime, $uid, $path, $mime),
-                'viewUrl' => (!$isVideo && $mime !== 'image/gif') ? $this->buildSignedViewUrl($id, $mtime, $uid, $path, $mime) : null,
-                'videoStreamUrl' => $isVideo ? $this->buildSignedVideoUrl($id, $mtime, $uid, $path, $mime) : null,
-                'videoInfoUrl' => $isVideo ? $this->buildSignedVideoInfoUrl($id, $mtime, $uid, $path, $mime) : null,
+                ...$this->buildMediaUrls($id, $mtime, $uid, $path, $mime),
                 'shareUrl' => $token !== null ? $this->getPublicShareUrl($token) : null,
             ];
         }
@@ -620,7 +572,7 @@ final class ApiController extends Controller
         }
         $sRes->closeCursor();
 
-        $hiddenMap = $this->getHiddenMap($uid);
+        $hiddenMap = $this->hiddenFiles->get($uid);
         $items = [];
         $startIndex = 0;
         foreach ($rows as $idx => $row) {
@@ -648,10 +600,7 @@ final class ApiController extends Controller
                 'size' => (int) $row['size'],
                 'mtime' => $mtime,
                 'hidden' => isset($hiddenMap[$id]),
-                'thumbUrl' => $this->buildSignedThumbUrl($id, $mtime, $uid, $rowPath, $mime),
-                'viewUrl' => (!$isVideo && $mime !== 'image/gif') ? $this->buildSignedViewUrl($id, $mtime, $uid, $rowPath, $mime) : null,
-                'videoStreamUrl' => $isVideo ? $this->buildSignedVideoUrl($id, $mtime, $uid, $rowPath, $mime) : null,
-                'videoInfoUrl' => $isVideo ? $this->buildSignedVideoInfoUrl($id, $mtime, $uid, $rowPath, $mime) : null,
+                ...$this->buildMediaUrls($id, $mtime, $uid, $rowPath, $mime),
                 'shareUrl' => $token !== null ? $this->getPublicShareUrl($token) : null,
             ];
         }
@@ -717,26 +666,18 @@ final class ApiController extends Controller
         $rowPath = (string) $row['path'];
         $mtime = (int) $row['mtime'];
         $maxDim = max($x, $y);
-        $signedUrl = '';
-
-        if ($isImage && $mime !== 'image/gif' && $maxDim > 512) {
-            $signed = $this->buildSignedViewUrl($id, $mtime, $uid, $rowPath, $mime);
-            if ($signed !== null && str_starts_with($signed, '/mosaic-img/')) {
-                $targetW = min(2560, max(512, $maxDim));
-                $signedUrl = str_replace('?w=2560', '?w=' . $targetW, $signed);
-            }
-        } else {
-            $signed = $this->buildSignedThumbUrl($id, $mtime, $uid, $rowPath, $mime);
-            if ($signed !== null && str_starts_with($signed, '/mosaic-thumb/')) {
-                $signedUrl = $signed;
-            }
-        }
-
-        if ($signedUrl === '') {
+        $token = $this->urlSigner->userToken($id, $mtime, $uid . '/' . $rowPath, $mime);
+        if ($token === null || !$this->isThumbdReachable()) {
             return $fallback();
         }
 
-        $resp = new RedirectResponse($signedUrl, Http::STATUS_TEMPORARY_REDIRECT);
+        // fb=1: files the daemon cannot render are sent back to Nextcloud's own preview generator
+        $query = 'fb=1&x=' . max(16, $x) . '&y=' . max(16, $y);
+        $url = $isImage && $mime !== 'image/gif' && $maxDim > 512
+            ? '/mosaic-img/' . $token . '?w=' . min(2560, $maxDim) . '&' . $query
+            : '/mosaic-thumb/' . $token . '?' . $query;
+
+        $resp = new RedirectResponse($url, Http::STATUS_TEMPORARY_REDIRECT);
         $resp->addHeader('X-Mosaic-Preview', '1');
         $resp->cacheFor(3600);
         return $resp;
@@ -990,6 +931,17 @@ final class ApiController extends Controller
     }
 
     #[NoAdminRequired]
+    #[NoCSRFRequired]
+    public function hidden(): JSONResponse
+    {
+        $uid = $this->getUid();
+        if ($uid === null) {
+            return new JSONResponse(['error' => 'Unauthorized'], Http::STATUS_UNAUTHORIZED);
+        }
+        return new JSONResponse(['ids' => array_keys($this->hiddenFiles->get($uid))]);
+    }
+
+    #[NoAdminRequired]
     public function toggleHide(int $fileid): JSONResponse
     {
         $uid = $this->getUid();
@@ -1014,7 +966,7 @@ final class ApiController extends Controller
             return new JSONResponse(['error' => 'File not found'], Http::STATUS_NOT_FOUND);
         }
 
-        $map = $this->getHiddenMap($uid);
+        $map = $this->hiddenFiles->get($uid);
         if (isset($map[$fileid])) {
             unset($map[$fileid]);
             $hidden = false;
@@ -1022,7 +974,7 @@ final class ApiController extends Controller
             $map[$fileid] = true;
             $hidden = true;
         }
-        $this->saveHiddenMap($uid, $map);
+        $this->hiddenFiles->save($uid, $map);
 
         return new JSONResponse([
             'id' => $fileid,

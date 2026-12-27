@@ -1,15 +1,17 @@
 [package]
 name = "mosaic-thumbd"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 
 [dependencies]
 tiny_http = "0.12"
-rayon = "1.10"
+socket2 = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+chacha20poly1305 = "0.10"
 fast_image_resize = { version = "5", features = ["image"] }
 
 [profile.release]

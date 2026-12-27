@@ -48,6 +48,13 @@
     const MUTE_KEY = 'mosaic_video_muted';
     let toastTimer = null;
 
+    // Browser shortcuts (Ctrl+S, Ctrl+F...) and typing must never trigger player or share actions
+    function isShortcutBlocked(e) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return true;
+        const t = e.target;
+        return Boolean(t && t.closest && t.closest('input:not([type="range"]), textarea, select, [contenteditable="true"]'));
+    }
+
     function showToast(msg, isError) {
         if (!toastEl) return;
         toastEl.textContent = msg;
@@ -291,7 +298,17 @@
         defaultQ: '480',
         nativeMode: false,
         fallbackTried: false,
+        nativeTried: false,
+        pendingSeek: null,
         started: false,
+    };
+
+    // Rapid seeks (held J/L, repeated clicks) collapse into one new stream
+    let seekTimer = null;
+    let lastSeekAt = -Infinity;
+    const cancelPendingSeek = () => {
+        clearTimeout(seekTimer);
+        pState.pendingSeek = null;
     };
 
     let idleTimer = null;
@@ -329,6 +346,7 @@
     qSelect.addEventListener('blur', scheduleIdleHide);
 
     const currentTimeTotal = () => {
+        if (pState.pendingSeek !== null) return pState.pendingSeek;
         const base = pState.nativeMode ? 0 : pState.seekOffset;
         return Math.max(0, Math.min(pState.duration || Infinity, base + (video.currentTime || 0)));
     };
@@ -354,6 +372,7 @@
     const fallbackToVaapiOrig = (ss) => {
         if (pState.fallbackTried || !item.videoStreamUrl) return;
         pState.fallbackTried = true;
+        cancelPendingSeek();
         pState.nativeMode = false;
         pState.seekOffset = Math.max(0, ss || 0);
         spinner.hidden = false;
@@ -367,11 +386,13 @@
         pState.started = true;
         pState.currentQ = String(q);
         pState.fallbackTried = false;
+        cancelPendingSeek();
         bigPlay.hidden = true;
         spinner.hidden = false;
 
         if (q === 'orig') {
             pState.nativeMode = true;
+            pState.nativeTried = true;
             pState.seekOffset = 0;
             video.addEventListener('loadedmetadata', () => {
                 if (!pState.nativeMode) return;
@@ -396,6 +417,15 @@
         updateTimeUI();
     };
 
+    const commitSeek = () => {
+        pState.seekOffset = pState.pendingSeek;
+        cancelPendingSeek();
+        lastSeekAt = performance.now();
+        video.src = streamUrlFor(pState.currentQ, pState.seekOffset);
+        video.load();
+        video.play().catch(() => {});
+    };
+
     const seekTo = (targetSec) => {
         const dur = pState.duration || video.duration || 0;
         const clamped = Math.max(0, dur > 0 ? Math.min(dur - 0.1, targetSec) : targetSec);
@@ -407,12 +437,12 @@
             try { video.currentTime = clamped; } catch (_) {}
             updateTimeUI();
         } else {
-            pState.seekOffset = clamped;
+            cancelPendingSeek();
+            pState.pendingSeek = clamped;
             spinner.hidden = false;
-            video.src = streamUrlFor(pState.currentQ, clamped);
-            video.load();
-            video.play().catch(() => {});
             updateTimeUI();
+            if (performance.now() - lastSeekAt > 500) commitSeek();
+            else seekTimer = setTimeout(commitSeek, 200);
         }
     };
 
@@ -454,8 +484,16 @@
     video.addEventListener('waiting', () => { spinner.hidden = false; });
     video.addEventListener('timeupdate', updateTimeUI);
     video.addEventListener('error', () => {
-        if (pState.nativeMode) fallbackToVaapiOrig(currentTimeTotal());
-        else spinner.hidden = true;
+        const at = currentTimeTotal();
+        if (pState.nativeMode) {
+            fallbackToVaapiOrig(at);
+        } else if (!pState.nativeTried) {
+            // Transcoder unavailable or signed URL expired: play the original file
+            qSelect.value = 'orig';
+            startStream('orig', at);
+        } else {
+            spinner.hidden = true;
+        }
     });
     video.addEventListener('click', togglePlay);
     video.addEventListener('dblclick', toggleFs);
@@ -497,10 +535,13 @@
         if ((pState.duration || video.duration || 0) > 0) seekTo(sec);
     });
     qSelect.addEventListener('change', () => {
+        qSelect.blur();
+        pState.nativeTried = false;
         startStream(qSelect.value, currentTimeTotal());
     });
 
     document.addEventListener('keydown', (e) => {
+        if (isShortcutBlocked(e)) return;
         if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
             e.preventDefault();
             togglePlay();

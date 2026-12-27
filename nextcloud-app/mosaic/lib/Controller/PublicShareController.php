@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace OCA\Mosaic\Controller;
 
 use OCA\Mosaic\AppInfo\Application;
+use OCA\Mosaic\Service\UrlSigner;
+use OCP\App\IAppManager;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
@@ -24,7 +26,6 @@ use OCP\Share\IShare;
 
 final class PublicShareController extends Controller
 {
-    private const THUMBD_SECRET_FILE = '/etc/mosaic-thumbd.secret';
     private const CONVERT_MIMES = ['image/heic', 'image/heif', 'image/tiff'];
     private const VIEW_MAX_SIZE = 2048;
     private const VIEW_QUALITY = 88;
@@ -34,15 +35,18 @@ final class PublicShareController extends Controller
         private readonly IShareManager $shareManager,
         private readonly IURLGenerator $urlGenerator,
         private readonly IConfig $config,
+        private readonly UrlSigner $urlSigner,
+        private readonly IAppManager $appManager,
     ) {
         parent::__construct(Application::APP_ID, $request);
     }
 
-    private function getHmacSecret(): string
+    /**
+     * App assets are served with a six month lifetime, so their URL has to change with the version.
+     */
+    private function assetUrl(string $path): string
     {
-        $secretFile = (string) $this->config->getSystemValue('mosaic.secret_file', self::THUMBD_SECRET_FILE);
-        $raw = @file_get_contents($secretFile);
-        return is_string($raw) ? trim($raw) : '';
+        return '/apps/mosaic/' . $path . '?v=' . rawurlencode($this->appManager->getAppVersion(Application::APP_ID));
     }
 
     private function detectLang(): string
@@ -127,31 +131,8 @@ final class PublicShareController extends Controller
             'owner' => $owner,
             'fcPath' => $fcPath,
             'realPath' => $realPath,
+            'expires' => $exp?->getTimestamp(),
         ];
-    }
-
-    /**
-     * @param array<string, mixed> $info
-     */
-    private function buildSignedPath(string $prefix, array $info): ?string
-    {
-        $secret = $this->getHmacSecret();
-        if ($secret === '') {
-            return null;
-        }
-        $payload = json_encode([
-            'i' => (int) $info['fileid'],
-            'm' => (int) $info['mtime'],
-            'p' => $info['owner'] . '/' . $info['fcPath'],
-            't' => (string) $info['mime'],
-            'e' => time() + 86400,
-        ], JSON_UNESCAPED_SLASHES);
-        if (!is_string($payload)) {
-            return null;
-        }
-        $b64 = rtrim(strtr(base64_encode($payload), '+/', '-_'), '=');
-        $sig = hash_hmac('sha256', $b64, $secret);
-        return $prefix . $b64 . '/' . $sig;
     }
 
     private function htmlResponse(string $html, int $status = Http::STATUS_OK, string $nonce = ''): DataDisplayResponse
@@ -199,7 +180,7 @@ final class PublicShareController extends Controller
             $html = '<!DOCTYPE html><html lang="' . $lang . '"><head><meta charset="utf-8">'
                 . '<meta name="viewport" content="width=device-width, initial-scale=1">'
                 . '<title>' . self::h($notFoundTitle) . '</title>'
-                . '<link rel="stylesheet" href="/apps/mosaic/css/mosaic.css">'
+                . '<link rel="stylesheet" href="' . self::h($this->assetUrl('css/mosaic.css')) . '">'
                 . '</head><body class="mosaic-pub-body"><div class="mosaic-pub-empty">'
                 . self::h($notFoundText) . '</div></body></html>';
             return $this->htmlResponse($html, Http::STATUS_NOT_FOUND);
@@ -218,12 +199,22 @@ final class PublicShareController extends Controller
         }
         $nonce = base64_encode(random_bytes(16));
 
-        $thumbUrl = $this->buildSignedPath('/mosaic-thumb/', $info) ?? '';
+        $mediaToken = $this->urlSigner->publicToken(
+            (int) $info['fileid'],
+            (int) $info['mtime'],
+            $info['owner'] . '/' . $info['fcPath'],
+            $mime,
+            $info['expires'],
+        );
+        $signed = static fn (string $prefix, bool $applies = true): string => $mediaToken !== null && $applies ? $prefix . $mediaToken : '';
+        $thumbUrl = $signed('/mosaic-thumb/');
         $ogImage = $thumbUrl !== '' ? $absBase . $thumbUrl : '';
-        $signedImg = (!$isVideo && $mime !== 'image/gif') ? ($this->buildSignedPath('/mosaic-img/', $info) ?? '') : '';
-        $viewUrl = $signedImg !== '' ? $signedImg . '?w=2560' : '';
-        $videoStreamUrl = $isVideo ? ($this->buildSignedPath('/mosaic-video/', $info) ?? '') : '';
-        $videoInfoUrl = $isVideo ? ($this->buildSignedPath('/mosaic-video-info/', $info) ?? '') : '';
+        $viewUrl = $signed('/mosaic-img/', !$isVideo && $mime !== 'image/gif');
+        if ($viewUrl !== '') {
+            $viewUrl .= '?w=2560';
+        }
+        $videoStreamUrl = $signed('/mosaic-video/', $isVideo);
+        $videoInfoUrl = $signed('/mosaic-video-info/', $isVideo);
         $rawUrl = '/apps/mosaic/s/' . rawurlencode($token) . '/raw';
         $downloadUrl = $rawUrl . '?download=1';
 
@@ -243,8 +234,8 @@ final class PublicShareController extends Controller
             . '<meta property="og:title" content="' . self::h($name) . '">'
             . '<meta property="og:type" content="' . ($isVideo ? 'video.other' : 'website') . '">'
             . $ogMeta
-            . '<link rel="stylesheet" href="/apps/mosaic/css/mosaic.css">'
-            . '<script defer nonce="' . self::h($nonce) . '" src="/apps/mosaic/js/public-share.js"></script>'
+            . '<link rel="stylesheet" href="' . self::h($this->assetUrl('css/mosaic.css')) . '">'
+            . '<script defer nonce="' . self::h($nonce) . '" src="' . self::h($this->assetUrl('js/public-share.js')) . '"></script>'
             . '</head>'
             . '<body class="mosaic-pub-body">'
             . '<div id="mosaic-public-root" class="mosaic-pub-wrap"'
@@ -337,7 +328,9 @@ final class PublicShareController extends Controller
                 $start = $m[1] !== '' ? (int) $m[1] : 0;
                 $end = $m[2] !== '' ? (int) $m[2] : ($fileSize - 1);
             }
-            if ($start >= $fileSize || $end >= $fileSize || $start > $end) {
+            // An end beyond EOF is valid and means "up to the last byte" (RFC 9110, 14.1.2)
+            $end = min($end, $fileSize - 1);
+            if ($start >= $fileSize || $start > $end) {
                 return new DataDisplayResponse('', 416, [
                     'Content-Range' => 'bytes */' . $fileSize,
                 ]);

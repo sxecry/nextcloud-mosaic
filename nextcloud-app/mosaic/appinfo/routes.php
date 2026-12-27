@@ -12,6 +12,7 @@ return [
         ['name' => 'Api#view', 'url' => '/api/view/{fileid}', 'verb' => 'GET'],
         ['name' => 'Api#createShare', 'url' => '/api/share/{fileid}', 'verb' => 'POST'],
         ['name' => 'Api#deleteShare', 'url' => '/api/share/{fileid}', 'verb' => 'DELETE'],
+        ['name' => 'Api#hidden', 'url' => '/api/hidden', 'verb' => 'GET'],
         ['name' => 'Api#toggleHide', 'url' => '/api/hide/{fileid}', 'verb' => 'POST'],
         ['name' => 'PublicShare#show', 'url' => '/s/{token}', 'verb' => 'GET'],
         ['name' => 'PublicShare#raw', 'url' => '/s/{token}/raw', 'verb' => 'GET'],

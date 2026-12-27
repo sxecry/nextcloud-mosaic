@@ -318,10 +318,6 @@ body:has(#mosaic-root) #content {
     z-index: 2;
 }
 
-.mosaic-grid:not(.show-hidden) .mosaic-tile.is-hidden {
-    cursor: default;
-}
-
 .mosaic-grid:not(.show-hidden) .mosaic-tile.is-hidden img {
     filter: blur(26px) brightness(0.38);
     transform: scale(1.18);

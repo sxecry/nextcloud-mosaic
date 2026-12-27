@@ -1389,31 +1389,46 @@
         return state.lbIndex >= 0 ? state.items[state.lbIndex] : state.standaloneItem;
     }
 
-    function parseHashItemId() {
+    function parseUrlItemId(includeInitialData) {
+        const sp = new URLSearchParams(window.location.search || '');
+        const qVal = parseInt(sp.get('item') || '0', 10) || 0;
+        if (qVal > 0) return qVal;
+        if (includeInitialData) {
+            const dVal = parseInt(root.dataset.initialItem || '0', 10) || 0;
+            if (dVal > 0) return dVal;
+        }
         const m = /^#item=(\d+)$/.exec(window.location.hash || '');
         return m ? (parseInt(m[1], 10) || 0) : 0;
     }
 
-    function setHashItem(id, push) {
-        const nextHash = `#item=${id}`;
-        if (window.location.hash === nextHash) return;
+    function setUrlItem(id, push) {
         try {
+            const u = new URL(window.location.href);
+            if (u.searchParams.get('item') === String(id) && !u.hash) return;
+            u.searchParams.set('item', String(id));
+            u.hash = '';
+            const nextUrl = u.pathname + u.search;
             if (push) {
-                history.pushState({ mosaicItem: id }, '', nextHash);
+                history.pushState({ mosaicItem: id }, '', nextUrl);
             } else {
-                history.replaceState({ mosaicItem: id }, '', nextHash);
+                history.replaceState({ mosaicItem: id }, '', nextUrl);
             }
         } catch (_) {
-            window.location.hash = nextHash;
+            window.location.hash = `#item=${id}`;
         }
     }
 
-    function clearHashItem() {
-        if (!/^#item=\d+$/.test(window.location.hash || '')) return;
+    function clearUrlItem() {
         try {
-            history.replaceState(null, '', window.location.pathname + window.location.search);
+            const u = new URL(window.location.href);
+            const hadParam = u.searchParams.has('item');
+            const hadHash = /^#item=\d+$/.test(u.hash || '');
+            if (!hadParam && !hadHash) return;
+            u.searchParams.delete('item');
+            if (hadHash) u.hash = '';
+            history.replaceState(null, '', u.pathname + u.search + u.hash);
         } catch (_) {
-            window.location.hash = '';
+            if (/^#item=\d+$/.test(window.location.hash || '')) window.location.hash = '';
         }
     }
 
@@ -1433,7 +1448,7 @@
         state.lbIndex = index;
         lb.hidden = false;
         document.body.style.overflow = 'hidden';
-        setHashItem(state.items[index].id, wasClosed);
+        setUrlItem(state.items[index].id, wasClosed);
         renderLightbox();
     }
 
@@ -1448,12 +1463,12 @@
         try {
             const resp = await fetch(`${apiBase}/api/item/${id}`, { credentials: 'same-origin' });
             if (!resp.ok) {
-                clearHashItem();
+                clearUrlItem();
                 return;
             }
             const data = await resp.json();
             if (!data || !data.item) {
-                clearHashItem();
+                clearUrlItem();
                 return;
             }
             const wasClosed = lb.hidden;
@@ -1463,14 +1478,14 @@
             state.standaloneNextId = data.nextId || null;
             lb.hidden = false;
             document.body.style.overflow = 'hidden';
-            setHashItem(data.item.id, Boolean(push && wasClosed));
+            setUrlItem(data.item.id, Boolean(push && wasClosed));
             renderLightbox();
         } catch (_) {
             // Keep page usable if deep-link fetch fails
         }
     }
 
-    function closeLightbox(skipHashClear) {
+    function closeLightbox(skipUrlClear) {
         teardownPlayer();
         lb.hidden = true;
         state.lbIndex = -1;
@@ -1478,7 +1493,7 @@
         state.standalonePrevId = null;
         state.standaloneNextId = null;
         document.body.style.overflow = '';
-        if (!skipHashClear) clearHashItem();
+        if (!skipUrlClear) clearUrlItem();
     }
 
     async function stepLightbox(delta) {
@@ -1497,7 +1512,7 @@
         }
         if (target < 0) return;
         state.lbIndex = target;
-        setHashItem(state.items[target].id, false);
+        setUrlItem(state.items[target].id, false);
         renderLightbox();
     }
 
@@ -1660,8 +1675,8 @@
     document.addEventListener('scroll', queueLoadCheck, { passive: true, capture: true });
     window.addEventListener('resize', queueLoadCheck, { passive: true });
 
-    function syncFromHash() {
-        const id = parseHashItemId();
+    function syncFromUrl() {
+        const id = parseUrlItemId(false);
         if (id > 0) {
             const cur = getActiveItem();
             if (!cur || cur.id !== id) {
@@ -1671,11 +1686,11 @@
             closeLightbox(true);
         }
     }
-    window.addEventListener('hashchange', syncFromHash);
-    window.addEventListener('popstate', syncFromHash);
+    window.addEventListener('hashchange', syncFromUrl);
+    window.addEventListener('popstate', syncFromUrl);
 
-    // Immediate load on page open (and restore deep-linked #item=<id> immediately in parallel)
-    const initialItemId = parseHashItemId();
+    // Immediate load on page open (and restore deep-linked ?item=<id> immediately in parallel)
+    const initialItemId = parseUrlItemId(true);
     loadMore(true);
     if (initialItemId > 0) {
         openByFileId(initialItemId, false);

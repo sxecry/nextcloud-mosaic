@@ -6,7 +6,8 @@ $isHu = $lang === 'hu';
      data-uid="<?php p($_['uid']); ?>"
      data-api-base="<?php p($_['apiBase']); ?>"
      data-dav-base="<?php p($_['davBase']); ?>"
-     data-lang="<?php p($lang); ?>">
+     data-lang="<?php p($lang); ?>"
+     data-initial-item="<?php p((string) ((int) ($_['initialItem'] ?? 0))); ?>">
 
     <header class="mosaic-toolbar">
         <div class="mosaic-toolbar-left">

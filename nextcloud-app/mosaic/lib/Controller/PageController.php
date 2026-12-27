@@ -30,7 +30,7 @@ final class PageController extends Controller
 
     #[NoAdminRequired]
     #[NoCSRFRequired]
-    public function index(): TemplateResponse
+    public function index(int $item = 0): TemplateResponse
     {
         \OCP\Util::addScript(Application::APP_ID, 'mosaic');
         \OCP\Util::addStyle(Application::APP_ID, 'mosaic');
@@ -53,6 +53,7 @@ final class PageController extends Controller
             'apiBase' => $apiBase,
             'davBase' => $davBase,
             'lang' => $lang,
+            'initialItem' => max(0, $item),
         ]);
 
         $csp = new ContentSecurityPolicy();

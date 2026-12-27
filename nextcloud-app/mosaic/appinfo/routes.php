@@ -6,6 +6,7 @@ return [
     'routes' => [
         ['name' => 'Page#index', 'url' => '/', 'verb' => 'GET'],
         ['name' => 'Api#list', 'url' => '/api/list', 'verb' => 'GET'],
+        ['name' => 'Api#item', 'url' => '/api/item/{fileid}', 'verb' => 'GET'],
         ['name' => 'Api#folder', 'url' => '/api/folder', 'verb' => 'GET'],
         ['name' => 'Api#preview', 'url' => '/api/preview', 'verb' => 'GET'],
         ['name' => 'Api#thumbs', 'url' => '/api/thumbs', 'verb' => 'GET'],

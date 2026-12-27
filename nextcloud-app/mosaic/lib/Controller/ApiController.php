@@ -509,6 +509,142 @@ final class ApiController extends Controller
 
     #[NoAdminRequired]
     #[NoCSRFRequired]
+    public function item(int $fileid): JSONResponse
+    {
+        $uid = $this->getUid();
+        if ($uid === null) {
+            return new JSONResponse(['error' => 'Unauthorized'], Http::STATUS_UNAUTHORIZED);
+        }
+        $storageId = $this->getStorageNumericId($uid);
+        if ($storageId === null) {
+            return new JSONResponse(['error' => 'Storage not found'], Http::STATUS_NOT_FOUND);
+        }
+
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('fc.fileid', 'fc.path', 'fc.name', 'fc.size', 'fc.mtime', 'm.mimetype')
+            ->from('filecache', 'fc')
+            ->innerJoin('fc', 'mimetypes', 'm', $qb->expr()->eq('fc.mimetype', 'm.id'))
+            ->where($qb->expr()->eq('fc.storage', $qb->createNamedParameter($storageId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->eq('fc.fileid', $qb->createNamedParameter($fileid, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->like('fc.path', $qb->createNamedParameter('files/%')))
+            ->andWhere($qb->expr()->gt('fc.size', $qb->createNamedParameter(0, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->orX(
+                $qb->expr()->andX(
+                    $qb->expr()->like('m.mimetype', $qb->createNamedParameter('image/%')),
+                    $qb->expr()->neq('m.mimetype', $qb->createNamedParameter('image/svg+xml')),
+                ),
+                $qb->expr()->like('m.mimetype', $qb->createNamedParameter('video/%')),
+            ))
+            ->setMaxResults(1);
+        $res = $qb->executeQuery();
+        $row = $res->fetch();
+        $res->closeCursor();
+        if ($row === false) {
+            return new JSONResponse(['error' => 'Not found'], Http::STATUS_NOT_FOUND);
+        }
+
+        $id = (int) $row['fileid'];
+        $mtime = (int) $row['mtime'];
+        $path = (string) $row['path'];
+        $relPath = str_starts_with($path, 'files/') ? substr($path, 6) : $path;
+        $dir = dirname($relPath);
+        $folder = ($dir === '.' || $dir === '') ? '' : $dir;
+        $mime = (string) $row['mimetype'];
+        $isVideo = str_starts_with($mime, 'video/');
+
+        $shareToken = null;
+        $sQb = $this->db->getQueryBuilder();
+        $sQb->select('token')
+            ->from('share')
+            ->where($sQb->expr()->eq('share_type', $sQb->createNamedParameter(IShare::TYPE_LINK, IQueryBuilder::PARAM_INT)))
+            ->andWhere($sQb->expr()->eq('uid_owner', $sQb->createNamedParameter($uid)))
+            ->andWhere($sQb->expr()->eq('item_source', $sQb->createNamedParameter((string) $id)))
+            ->setMaxResults(1);
+        $sRes = $sQb->executeQuery();
+        $sRow = $sRes->fetch();
+        $sRes->closeCursor();
+        if ($sRow !== false && !empty($sRow['token'])) {
+            $shareToken = (string) $sRow['token'];
+        }
+
+        $hiddenMap = $this->hiddenFiles->get($uid);
+        $aiMap = $this->aiIndex->getByFileIds([$id]);
+
+        $findNeighbor = function (bool $newer) use ($storageId, $mtime, $id, $hiddenMap): ?int {
+            $nQb = $this->db->getQueryBuilder();
+            $nQb->select('fc.fileid')
+                ->from('filecache', 'fc')
+                ->innerJoin('fc', 'mimetypes', 'm', $nQb->expr()->eq('fc.mimetype', 'm.id'))
+                ->where($nQb->expr()->eq('fc.storage', $nQb->createNamedParameter($storageId, IQueryBuilder::PARAM_INT)))
+                ->andWhere($nQb->expr()->like('fc.path', $nQb->createNamedParameter('files/%')))
+                ->andWhere($nQb->expr()->gt('fc.size', $nQb->createNamedParameter(0, IQueryBuilder::PARAM_INT)))
+                ->andWhere($nQb->expr()->orX(
+                    $nQb->expr()->andX(
+                        $nQb->expr()->like('m.mimetype', $nQb->createNamedParameter('image/%')),
+                        $nQb->expr()->neq('m.mimetype', $nQb->createNamedParameter('image/svg+xml')),
+                    ),
+                    $nQb->expr()->like('m.mimetype', $nQb->createNamedParameter('video/%')),
+                ));
+            if ($newer) {
+                $nQb->andWhere($nQb->expr()->orX(
+                    $nQb->expr()->gt('fc.mtime', $nQb->createNamedParameter($mtime, IQueryBuilder::PARAM_INT)),
+                    $nQb->expr()->andX(
+                        $nQb->expr()->eq('fc.mtime', $nQb->createNamedParameter($mtime, IQueryBuilder::PARAM_INT)),
+                        $nQb->expr()->gt('fc.fileid', $nQb->createNamedParameter($id, IQueryBuilder::PARAM_INT)),
+                    ),
+                ))
+                    ->orderBy('fc.mtime', 'ASC')
+                    ->addOrderBy('fc.fileid', 'ASC');
+            } else {
+                $nQb->andWhere($nQb->expr()->orX(
+                    $nQb->expr()->lt('fc.mtime', $nQb->createNamedParameter($mtime, IQueryBuilder::PARAM_INT)),
+                    $nQb->expr()->andX(
+                        $nQb->expr()->eq('fc.mtime', $nQb->createNamedParameter($mtime, IQueryBuilder::PARAM_INT)),
+                        $nQb->expr()->lt('fc.fileid', $nQb->createNamedParameter($id, IQueryBuilder::PARAM_INT)),
+                    ),
+                ))
+                    ->orderBy('fc.mtime', 'DESC')
+                    ->addOrderBy('fc.fileid', 'DESC');
+            }
+            $nQb->setMaxResults(20);
+            $nRes = $nQb->executeQuery();
+            $found = null;
+            while (($nRow = $nRes->fetch()) !== false) {
+                $cand = (int) $nRow['fileid'];
+                if (!isset($hiddenMap[$cand])) {
+                    $found = $cand;
+                    break;
+                }
+            }
+            $nRes->closeCursor();
+            return $found;
+        };
+
+        $item = [
+            'id' => $id,
+            'name' => (string) $row['name'],
+            'relPath' => $relPath,
+            'folder' => $folder,
+            'mime' => $mime,
+            'isVideo' => $isVideo,
+            'needsConvert' => in_array($mime, self::CONVERT_MIMES, true),
+            'size' => (int) $row['size'],
+            'mtime' => $mtime,
+            'hidden' => isset($hiddenMap[$id]),
+            ...$this->buildMediaUrls($id, $mtime, $uid, $path, $mime),
+            'shareUrl' => $shareToken !== null ? $this->getPublicShareUrl($shareToken) : null,
+            'ai' => $aiMap[$id] ?? null,
+        ];
+
+        return new JSONResponse([
+            'item' => $item,
+            'prevId' => $findNeighbor(true),
+            'nextId' => $findNeighbor(false),
+        ]);
+    }
+
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
     public function folder(int $fileid = 0, string $path = '', string $sort = 'mtime', string $dir = 'desc'): JSONResponse
     {
         $uid = $this->getUid();

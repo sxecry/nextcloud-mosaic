@@ -139,6 +139,9 @@
         showHidden: false,
         hiddenCount: 0,
         lbIndex: -1,
+        standaloneItem: null,
+        standalonePrevId: null,
+        standaloneNextId: null,
         playerCtrl: null,
         requestGen: 0,
         abortCtrl: null,
@@ -1223,7 +1226,7 @@
     }
 
     function renderLightbox() {
-        const item = state.items[state.lbIndex];
+        const item = getActiveItem();
         if (!item) return;
 
         lbName.textContent = item.name;
@@ -1233,7 +1236,9 @@
         if (dt) parts.push(dt);
         const sz = formatSize(item.size);
         if (sz) parts.push(sz);
-        parts.push(`${state.lbIndex + 1} / ${state.total.toLocaleString(LOCALE)}`);
+        if (state.lbIndex >= 0) {
+            parts.push(`${state.lbIndex + 1} / ${state.total.toLocaleString(LOCALE)}`);
+        }
         lbMeta.textContent = parts.join(' • ');
 
         const dlUrl = getDownloadUrl(item);
@@ -1322,20 +1327,21 @@
             hi.alt = item.name;
 
             let low = null;
-            if (tileImg && tileImg.src) {
+            const lowSrc = (tileImg && tileImg.src) || item.thumbUrl || '';
+            if (lowSrc) {
                 low = document.createElement('img');
                 low.className = 'mosaic-img-low';
                 low.alt = '';
-                low.src = tileImg.src;
+                low.src = lowSrc;
                 stack.appendChild(low);
             }
             stack.appendChild(hi);
             lbContent.appendChild(stack);
 
             const reveal = () => {
-                if (state.lbIndex !== currentIndex || lb.hidden) return;
+                if (getActiveItem() !== item || lb.hidden) return;
                 hi.classList.add('ready');
-                preloadAround(currentIndex);
+                if (state.lbIndex === currentIndex) preloadAround(currentIndex);
                 if (low) {
                     setTimeout(() => {
                         if (low && low.parentNode) low.parentNode.removeChild(low);
@@ -1345,7 +1351,7 @@
 
             let fallbackUsed = false;
             hi.addEventListener('error', () => {
-                if (state.lbIndex !== currentIndex || lb.hidden) return;
+                if (getActiveItem() !== item || lb.hidden) return;
                 if (!fallbackUsed && mediaUrl && hi.src !== mediaUrl && viewUrl !== mediaUrl) {
                     fallbackUsed = true;
                     hi.addEventListener('load', reveal, { once: true });
@@ -1358,7 +1364,7 @@
             if (hi.complete && hi.naturalWidth > 0) {
                 hi.classList.add('ready');
                 if (low && low.parentNode) low.parentNode.removeChild(low);
-                preloadAround(currentIndex);
+                if (state.lbIndex === currentIndex) preloadAround(currentIndex);
             } else if (typeof hi.decode === 'function') {
                 hi.decode().then(reveal).catch(() => {
                     hi.addEventListener('load', reveal, { once: true });
@@ -1368,11 +1374,47 @@
             }
         }
 
-        lbPrev.disabled = findVisibleIndex(state.lbIndex, -1) < 0;
-        lbNext.disabled = findVisibleIndex(state.lbIndex, 1) < 0 && !state.hasMore;
+        if (state.lbIndex >= 0) {
+            lbPrev.disabled = findVisibleIndex(state.lbIndex, -1) < 0;
+            lbNext.disabled = findVisibleIndex(state.lbIndex, 1) < 0 && !state.hasMore;
+            // Neighbours must not compete with the picture on screen; images trigger this when shown
+            if (item.isVideo) setTimeout(() => preloadAround(currentIndex), 800);
+        } else {
+            lbPrev.disabled = !state.standalonePrevId;
+            lbNext.disabled = !state.standaloneNextId;
+        }
+    }
 
-        // Neighbours must not compete with the picture on screen; images trigger this when shown
-        if (item.isVideo) setTimeout(() => preloadAround(currentIndex), 800);
+    function getActiveItem() {
+        return state.lbIndex >= 0 ? state.items[state.lbIndex] : state.standaloneItem;
+    }
+
+    function parseHashItemId() {
+        const m = /^#item=(\d+)$/.exec(window.location.hash || '');
+        return m ? (parseInt(m[1], 10) || 0) : 0;
+    }
+
+    function setHashItem(id, push) {
+        const nextHash = `#item=${id}`;
+        if (window.location.hash === nextHash) return;
+        try {
+            if (push) {
+                history.pushState({ mosaicItem: id }, '', nextHash);
+            } else {
+                history.replaceState({ mosaicItem: id }, '', nextHash);
+            }
+        } catch (_) {
+            window.location.hash = nextHash;
+        }
+    }
+
+    function clearHashItem() {
+        if (!/^#item=\d+$/.test(window.location.hash || '')) return;
+        try {
+            history.replaceState(null, '', window.location.pathname + window.location.search);
+        } catch (_) {
+            window.location.hash = '';
+        }
     }
 
     function preloadAround(index) {
@@ -1384,21 +1426,68 @@
 
     function openLightbox(index) {
         if (index < 0 || index >= state.items.length) return;
+        const wasClosed = lb.hidden;
+        state.standaloneItem = null;
+        state.standalonePrevId = null;
+        state.standaloneNextId = null;
         state.lbIndex = index;
         lb.hidden = false;
         document.body.style.overflow = 'hidden';
+        setHashItem(state.items[index].id, wasClosed);
         renderLightbox();
     }
 
-    function closeLightbox() {
+    async function openByFileId(fileid, push) {
+        const id = parseInt(fileid, 10) || 0;
+        if (id <= 0) return;
+        const idx = state.items.findIndex((it) => it.id === id);
+        if (idx >= 0) {
+            openLightbox(idx);
+            return;
+        }
+        try {
+            const resp = await fetch(`${apiBase}/api/item/${id}`, { credentials: 'same-origin' });
+            if (!resp.ok) {
+                clearHashItem();
+                return;
+            }
+            const data = await resp.json();
+            if (!data || !data.item) {
+                clearHashItem();
+                return;
+            }
+            const wasClosed = lb.hidden;
+            state.lbIndex = -1;
+            state.standaloneItem = data.item;
+            state.standalonePrevId = data.prevId || null;
+            state.standaloneNextId = data.nextId || null;
+            lb.hidden = false;
+            document.body.style.overflow = 'hidden';
+            setHashItem(data.item.id, Boolean(push && wasClosed));
+            renderLightbox();
+        } catch (_) {
+            // Keep page usable if deep-link fetch fails
+        }
+    }
+
+    function closeLightbox(skipHashClear) {
         teardownPlayer();
         lb.hidden = true;
         state.lbIndex = -1;
+        state.standaloneItem = null;
+        state.standalonePrevId = null;
+        state.standaloneNextId = null;
         document.body.style.overflow = '';
+        if (!skipHashClear) clearHashItem();
     }
 
     async function stepLightbox(delta) {
-        if (state.lbIndex < 0) return;
+        if (state.lbIndex < 0) {
+            if (!state.standaloneItem) return;
+            const nextId = delta < 0 ? state.standalonePrevId : state.standaloneNextId;
+            if (nextId) await openByFileId(nextId, false);
+            return;
+        }
         let target = findVisibleIndex(state.lbIndex, delta);
         while (target < 0 && delta > 0 && state.hasMore && !state.loading) {
             const prevLen = state.items.length;
@@ -1408,6 +1497,7 @@
         }
         if (target < 0) return;
         state.lbIndex = target;
+        setHashItem(state.items[target].id, false);
         renderLightbox();
     }
 
@@ -1489,17 +1579,17 @@
 
     if (lbHideBtn) {
         lbHideBtn.addEventListener('click', () => {
-            const item = state.items[state.lbIndex];
+            const item = getActiveItem();
             if (item) toggleHideItem(item);
         });
     }
 
-    lbClose.addEventListener('click', closeLightbox);
+    lbClose.addEventListener('click', () => closeLightbox(false));
     lbPrev.addEventListener('click', () => stepLightbox(-1));
     lbNext.addEventListener('click', () => stepLightbox(1));
 
     lbShareBtn.addEventListener('click', () => {
-        const item = state.items[state.lbIndex];
+        const item = getActiveItem();
         if (!item) return;
         shareItem(item, Boolean(item.shareUrl));
     });
@@ -1511,13 +1601,13 @@
     });
 
     lbRevoke.addEventListener('click', () => {
-        const item = state.items[state.lbIndex];
+        const item = getActiveItem();
         if (!item) return;
         revokeShare(item);
     });
 
     lbContent.addEventListener('click', (e) => {
-        if (e.target === lbContent) closeLightbox();
+        if (e.target === lbContent) closeLightbox(false);
     });
 
     lb.addEventListener('touchstart', (e) => {
@@ -1548,7 +1638,7 @@
         } else if (e.key === 'ArrowLeft') {
             stepLightbox(-1);
         } else if (e.key === 's' || e.key === 'S') {
-            const item = state.items[state.lbIndex];
+            const item = getActiveItem();
             if (item) shareItem(item, Boolean(item.shareUrl));
         } else if (state.playerCtrl) {
             if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
@@ -1570,6 +1660,24 @@
     document.addEventListener('scroll', queueLoadCheck, { passive: true, capture: true });
     window.addEventListener('resize', queueLoadCheck, { passive: true });
 
-    // Immediate load on page open
+    function syncFromHash() {
+        const id = parseHashItemId();
+        if (id > 0) {
+            const cur = getActiveItem();
+            if (!cur || cur.id !== id) {
+                openByFileId(id, false);
+            }
+        } else if (!lb.hidden) {
+            closeLightbox(true);
+        }
+    }
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+
+    // Immediate load on page open (and restore deep-linked #item=<id> immediately in parallel)
+    const initialItemId = parseHashItemId();
     loadMore(true);
+    if (initialItemId > 0) {
+        openByFileId(initialItemId, false);
+    }
 })();

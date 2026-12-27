@@ -23,7 +23,7 @@ $isHu = $lang === 'hu';
                 <option value="newest"><?php p($isHu ? 'Legújabb elöl' : 'Newest first'); ?></option>
                 <option value="uploaded"><?php p($isHu ? 'Feltöltés szerint' : 'By upload date'); ?></option>
             </select>
-            <input id="mosaic-search" class="mosaic-search" type="search" placeholder="<?php p($isHu ? 'Keresés fájlnév / mappa...' : 'Search filename / folder...'); ?>" autocomplete="off">
+            <input id="mosaic-search" class="mosaic-search" type="search" placeholder="<?php p($isHu ? 'Keresés név, címke, leírás, szöveg...' : 'Search name, tag, description, text...'); ?>" autocomplete="off">
             <button type="button" id="mosaic-toggle-hidden" class="mosaic-btn mosaic-btn-hidden" title="<?php p($isHu ? 'Rejtett/homályosított képek megjelenítése vagy elrejtése' : 'Show or hide blurred/hidden items'); ?>"><?php p($isHu ? '🙈 Rejtettek: ki' : '🙈 Hidden: off'); ?></button>
             <div class="mosaic-seg" role="group" aria-label="<?php p($isHu ? 'Méret' : 'Size'); ?>">
                 <button type="button" class="mosaic-size" data-size="s" title="<?php p($isHu ? 'Kicsi' : 'Small'); ?>">S</button>
@@ -63,6 +63,8 @@ $isHu = $lang === 'hu';
             <a id="mosaic-lb-open" class="mosaic-btn mosaic-btn-small" target="_blank" rel="noopener"><?php p($isHu ? 'Megnyitás' : 'Open'); ?></a>
             <button type="button" id="mosaic-lb-revoke" class="mosaic-btn mosaic-btn-small mosaic-btn-danger"><?php p($isHu ? 'Megosztás törlése' : 'Remove share'); ?></button>
         </div>
+
+        <div id="mosaic-lb-ai" class="mosaic-lb-ai" hidden></div>
 
         <div class="mosaic-lb-stage">
             <button type="button" id="mosaic-lb-prev" class="mosaic-lb-nav mosaic-lb-prev" aria-label="<?php p($isHu ? 'Előző' : 'Previous'); ?>">‹</button>

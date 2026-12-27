@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OCA\Mosaic\Controller;
 
 use OCA\Mosaic\AppInfo\Application;
+use OCA\Mosaic\Service\AiIndex;
 use OCA\Mosaic\Service\HiddenFiles;
 use OCA\Mosaic\Service\UrlSigner;
 use OCP\AppFramework\Controller;
@@ -86,6 +87,7 @@ final class ApiController extends Controller
         private readonly IConfig $config,
         private readonly UrlSigner $urlSigner,
         private readonly HiddenFiles $hiddenFiles,
+        private readonly AiIndex $aiIndex,
     ) {
         parent::__construct(Application::APP_ID, $request);
     }
@@ -303,7 +305,21 @@ final class ApiController extends Controller
         $q = trim($q);
         $fetchTotal = ($offset === 0) || ($needTotal !== 0);
 
-        $applyFilters = function (IQueryBuilder $qb) use ($storageId, $type, $q): void {
+        $aiReady = ($q !== '' || true) ? $this->aiIndex->ensureTable() : false;
+        $qTokens = [];
+        if ($q !== '') {
+            foreach (preg_split('/\s+/u', $q) ?: [] as $tok) {
+                $tok = trim($tok);
+                if ($tok !== '') {
+                    $qTokens[] = $tok;
+                }
+                if (count($qTokens) >= 6) {
+                    break;
+                }
+            }
+        }
+
+        $applyFilters = function (IQueryBuilder $qb) use ($storageId, $type, $qTokens, $aiReady): void {
             $qb->from('filecache', 'fc')
                 ->innerJoin('fc', 'mimetypes', 'm', $qb->expr()->eq('fc.mimetype', 'm.id'))
                 ->where($qb->expr()->eq('fc.storage', $qb->createNamedParameter($storageId, IQueryBuilder::PARAM_INT)))
@@ -325,10 +341,25 @@ final class ApiController extends Controller
                 ));
             }
 
-            if ($q !== '') {
-                // Anchored after "files/", otherwise every row would match "file"
-                $pattern = 'files/%' . $this->db->escapeLikeParameter($q) . '%';
-                $qb->andWhere($qb->expr()->iLike('fc.path', $qb->createNamedParameter($pattern)));
+            if ($qTokens !== []) {
+                if ($aiReady) {
+                    $qb->leftJoin('fc', 'mosaic_ai', 'ai', $qb->expr()->eq('ai.fileid', 'fc.fileid'));
+                }
+                foreach ($qTokens as $tok) {
+                    $esc = $this->db->escapeLikeParameter($tok);
+                    $pathPat = 'files/%' . $esc . '%';
+                    if ($aiReady) {
+                        $anyPat = '%' . $esc . '%';
+                        $qb->andWhere($qb->expr()->orX(
+                            $qb->expr()->iLike('fc.path', $qb->createNamedParameter($pathPat)),
+                            $qb->expr()->iLike('ai.tags', $qb->createNamedParameter($anyPat)),
+                            $qb->expr()->iLike('ai.description', $qb->createNamedParameter($anyPat)),
+                            $qb->expr()->iLike('ai.ocr_text', $qb->createNamedParameter($anyPat)),
+                        ));
+                    } else {
+                        $qb->andWhere($qb->expr()->iLike('fc.path', $qb->createNamedParameter($pathPat)));
+                    }
+                }
             }
         };
 
@@ -435,6 +466,8 @@ final class ApiController extends Controller
         }
 
         $hiddenMap = $this->hiddenFiles->get($uid);
+        $fileIds = array_map(static fn (array $r): int => (int) $r['fileid'], $rows);
+        $aiMap = $aiReady ? $this->aiIndex->getByFileIds($fileIds) : [];
         $items = [];
         foreach ($rows as $row) {
             $id = (int) $row['fileid'];
@@ -460,6 +493,7 @@ final class ApiController extends Controller
                 'hidden' => isset($hiddenMap[$id]),
                 ...$this->buildMediaUrls($id, $mtime, $uid, $path, $mime),
                 'shareUrl' => $token !== null ? $this->getPublicShareUrl($token) : null,
+                'ai' => $aiMap[$id] ?? null,
             ];
         }
 
@@ -573,6 +607,8 @@ final class ApiController extends Controller
         $sRes->closeCursor();
 
         $hiddenMap = $this->hiddenFiles->get($uid);
+        $fileIds = array_map(static fn (array $r): int => (int) $r['fileid'], $rows);
+        $aiMap = $this->aiIndex->getByFileIds($fileIds);
         $items = [];
         $startIndex = 0;
         foreach ($rows as $idx => $row) {
@@ -602,6 +638,7 @@ final class ApiController extends Controller
                 'hidden' => isset($hiddenMap[$id]),
                 ...$this->buildMediaUrls($id, $mtime, $uid, $rowPath, $mime),
                 'shareUrl' => $token !== null ? $this->getPublicShareUrl($token) : null,
+                'ai' => $aiMap[$id] ?? null,
             ];
         }
 
@@ -1009,5 +1046,141 @@ final class ApiController extends Controller
         } catch (\Throwable $e) {
             return new JSONResponse(['error' => $e->getMessage()], Http::STATUS_INTERNAL_SERVER_ERROR);
         }
+    }
+
+    private function verifyAiToken(): bool
+    {
+        $expected = trim((string) $this->config->getSystemValue('mosaic.ai_token', ''));
+        if ($expected === '') {
+            return false;
+        }
+        $provided = trim((string) $this->request->getHeader('X-Mosaic-AI-Token'));
+        return $provided !== '' && hash_equals($expected, $provided);
+    }
+
+    #[PublicPage]
+    #[NoCSRFRequired]
+    public function aiPending(string $user = '', int $limit = 50, int $afterId = 0): JSONResponse
+    {
+        if (!$this->verifyAiToken()) {
+            return new JSONResponse(['error' => 'Forbidden'], Http::STATUS_FORBIDDEN);
+        }
+        $user = trim($user);
+        if ($user === '') {
+            return new JSONResponse(['error' => 'Missing user'], Http::STATUS_BAD_REQUEST);
+        }
+        $storageId = $this->getStorageNumericId($user);
+        if ($storageId === null) {
+            return new JSONResponse(['error' => 'User storage not found'], Http::STATUS_NOT_FOUND);
+        }
+
+        $this->aiIndex->ensureTable();
+        $limit = max(1, min(200, $limit));
+
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('fc.fileid', 'fc.path', 'fc.name', 'fc.mtime', 'm.mimetype')
+            ->from('filecache', 'fc')
+            ->innerJoin('fc', 'mimetypes', 'm', $qb->expr()->eq('fc.mimetype', 'm.id'))
+            ->leftJoin('fc', 'mosaic_ai', 'ai', $qb->expr()->eq('ai.fileid', 'fc.fileid'))
+            ->where($qb->expr()->eq('fc.storage', $qb->createNamedParameter($storageId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->like('fc.path', $qb->createNamedParameter('files/%')))
+            ->andWhere($qb->expr()->gt('fc.size', $qb->createNamedParameter(0, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->like('m.mimetype', $qb->createNamedParameter('image/%')))
+            ->andWhere($qb->expr()->neq('m.mimetype', $qb->createNamedParameter('image/svg+xml')))
+            ->andWhere($qb->expr()->orX(
+                $qb->expr()->isNull('ai.fileid'),
+                $qb->expr()->neq('ai.mtime', 'fc.mtime'),
+            ));
+
+        if ($afterId > 0) {
+            $qb->andWhere($qb->expr()->gt('fc.fileid', $qb->createNamedParameter($afterId, IQueryBuilder::PARAM_INT)))
+                ->orderBy('fc.fileid', 'ASC');
+        } else {
+            $qb->orderBy('fc.mtime', 'DESC')
+                ->addOrderBy('fc.fileid', 'DESC');
+        }
+
+        $qb->setMaxResults($limit);
+        $res = $qb->executeQuery();
+        $rows = $res->fetchAll();
+        $res->closeCursor();
+
+        $items = [];
+        foreach ($rows as $row) {
+            $id = (int) $row['fileid'];
+            $mtime = (int) $row['mtime'];
+            $fcPath = (string) $row['path'];
+            $mime = (string) $row['mimetype'];
+            $token = $this->urlSigner->userToken($id, $mtime, $user . '/' . $fcPath, $mime);
+            if ($token === null) {
+                continue;
+            }
+            $items[] = [
+                'id' => $id,
+                'mtime' => $mtime,
+                'name' => (string) $row['name'],
+                'path' => $fcPath,
+                'mime' => $mime,
+                'imageUrl' => '/mosaic-img/' . $token . '?w=1024',
+            ];
+        }
+
+        return new JSONResponse([
+            'items' => $items,
+            'stats' => $this->aiIndex->getStats($storageId),
+        ]);
+    }
+
+    #[PublicPage]
+    #[NoCSRFRequired]
+    public function aiSave(): JSONResponse
+    {
+        if (!$this->verifyAiToken()) {
+            return new JSONResponse(['error' => 'Forbidden'], Http::STATUS_FORBIDDEN);
+        }
+        $raw = (string) file_get_contents('php://input');
+        $body = json_decode($raw, true);
+        if (!is_array($body) || !isset($body['items']) || !is_array($body['items'])) {
+            return new JSONResponse(['error' => 'Invalid JSON'], Http::STATUS_BAD_REQUEST);
+        }
+
+        $model = (string) ($body['model'] ?? '');
+        $syncSystemTags = (bool) ($body['syncSystemTags'] ?? true);
+        $this->aiIndex->ensureTable();
+
+        $saved = 0;
+        foreach (array_slice($body['items'], 0, 100) as $it) {
+            if (!is_array($it)) {
+                continue;
+            }
+            $id = (int) ($it['id'] ?? 0);
+            $mtime = (int) ($it['mtime'] ?? 0);
+            if ($id <= 0) {
+                continue;
+            }
+            $category = (string) ($it['category'] ?? 'photo');
+            $tags = isset($it['tags']) && is_array($it['tags']) ? $it['tags'] : [];
+            $desc = (string) ($it['description'] ?? '');
+            $ocr = (string) ($it['ocr'] ?? '');
+            $this->aiIndex->upsert($id, $mtime, $category, $tags, $desc, $ocr, $model, $syncSystemTags);
+            $saved += 1;
+        }
+
+        return new JSONResponse(['saved' => $saved]);
+    }
+
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
+    public function aiStats(): JSONResponse
+    {
+        $uid = $this->getUid();
+        if ($uid === null) {
+            return new JSONResponse(['error' => 'Unauthorized'], Http::STATUS_UNAUTHORIZED);
+        }
+        $storageId = $this->getStorageNumericId($uid);
+        if ($storageId === null) {
+            return new JSONResponse(['total' => 0, 'indexed' => 0, 'pending' => 0]);
+        }
+        return new JSONResponse($this->aiIndex->getStats($storageId));
     }
 }

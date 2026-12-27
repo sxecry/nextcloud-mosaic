@@ -41,6 +41,8 @@
         fullscreen: 'Teljes képernyő (F)',
         original: 'Eredeti',
         vaapiSwitched: 'Hardveres VA-API streamre váltva',
+        ocrBtn: '📝 Szöveg',
+        ocrCopied: 'Szöveg vágólapra másolva!',
     } : {
         files: 'files',
         loading: 'Loading…',
@@ -74,6 +76,8 @@
         fullscreen: 'Fullscreen (F)',
         original: 'Original',
         vaapiSwitched: 'Switched to hardware VA-API stream',
+        ocrBtn: '📝 Text',
+        ocrCopied: 'Text copied to clipboard!',
     };
 
     const apiBase = root.dataset.apiBase || '';
@@ -101,6 +105,7 @@
     const lbCopy = document.getElementById('mosaic-lb-copy');
     const lbOpen = document.getElementById('mosaic-lb-open');
     const lbRevoke = document.getElementById('mosaic-lb-revoke');
+    const lbAi = document.getElementById('mosaic-lb-ai');
     const lbContent = document.getElementById('mosaic-lb-content');
     const lbPrev = document.getElementById('mosaic-lb-prev');
     const lbNext = document.getElementById('mosaic-lb-next');
@@ -1236,6 +1241,65 @@
         lbDownload.setAttribute('download', item.name);
 
         renderShareBar(item);
+        if (lbAi) {
+            lbAi.innerHTML = '';
+            const ai = item.ai;
+            const hasTags = ai && Array.isArray(ai.tags) && ai.tags.length > 0;
+            const hasDesc = ai && typeof ai.description === 'string' && ai.description.trim() !== '';
+            const hasOcr = ai && typeof ai.ocr === 'string' && ai.ocr.trim() !== '';
+            if (hasTags || hasDesc || hasOcr) {
+                if (hasTags) {
+                    const tagsWrap = document.createElement('div');
+                    tagsWrap.className = 'mosaic-ai-tags';
+                    ai.tags.forEach((tag) => {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'mosaic-ai-tag';
+                        btn.textContent = `#${tag}`;
+                        btn.addEventListener('click', (e) => {
+                            e.stopPropagation();
+                            closeLightbox();
+                            searchEl.value = tag;
+                            state.q = tag;
+                            loadMore(true);
+                        });
+                        tagsWrap.appendChild(btn);
+                    });
+                    lbAi.appendChild(tagsWrap);
+                }
+                if (hasDesc) {
+                    const descEl = document.createElement('span');
+                    descEl.className = 'mosaic-ai-desc';
+                    descEl.textContent = ai.description.trim();
+                    lbAi.appendChild(descEl);
+                }
+                if (hasOcr) {
+                    const ocrText = ai.ocr.trim();
+                    const ocrBtn = document.createElement('button');
+                    ocrBtn.type = 'button';
+                    ocrBtn.className = 'mosaic-btn mosaic-btn-small mosaic-ai-ocr-btn';
+                    ocrBtn.textContent = T.ocrBtn;
+                    const ocrBox = document.createElement('pre');
+                    ocrBox.className = 'mosaic-ai-ocr-box';
+                    ocrBox.textContent = ocrText;
+                    ocrBox.hidden = true;
+                    ocrBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        ocrBox.hidden = !ocrBox.hidden;
+                    });
+                    ocrBox.addEventListener('click', async (e) => {
+                        e.stopPropagation();
+                        const ok = await copyToClipboard(ocrText);
+                        if (ok) showToast(T.ocrCopied);
+                    });
+                    lbAi.appendChild(ocrBtn);
+                    lbAi.appendChild(ocrBox);
+                }
+                lbAi.hidden = false;
+            } else {
+                lbAi.hidden = true;
+            }
+        }
         if (lbHideBtn) {
             lbHideBtn.textContent = item.hidden ? T.unhideShort : T.hideShort;
         }

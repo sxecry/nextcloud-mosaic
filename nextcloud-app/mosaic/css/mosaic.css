@@ -907,3 +907,78 @@ html, body.mosaic-pub-body {
     font-size: 16px;
     color: #9ba4b5;
 }
+
+/* AI tags, description & OCR bar inside lightbox */
+.mosaic-lb-ai {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 6px 14px;
+    background: rgba(16, 19, 25, 0.92);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 12px;
+    color: #d5dce6;
+    max-height: 22vh;
+    overflow-y: auto;
+    flex-shrink: 0;
+}
+
+.mosaic-lb-ai[hidden] {
+    display: none;
+}
+
+.mosaic-ai-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.mosaic-ai-tag {
+    border: 1px solid rgba(90, 160, 255, 0.35);
+    background: rgba(45, 110, 210, 0.18);
+    color: #b7d5ff;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    line-height: 1.4;
+    cursor: pointer;
+    margin: 0;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.mosaic-ai-tag:hover {
+    background: rgba(45, 110, 210, 0.38);
+    border-color: rgba(120, 180, 255, 0.7);
+    color: #fff;
+}
+
+.mosaic-ai-desc {
+    color: #b9c3d1;
+    font-style: italic;
+}
+
+.mosaic-ai-ocr-btn {
+    margin-left: auto;
+}
+
+.mosaic-ai-ocr-box {
+    width: 100%;
+    margin: 4px 0 0;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #e6ecf5;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 140px;
+    overflow-y: auto;
+    cursor: copy;
+}
+
+.mosaic-ai-ocr-box[hidden] {
+    display: none;
+}

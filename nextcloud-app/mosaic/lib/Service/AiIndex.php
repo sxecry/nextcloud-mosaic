@@ -133,7 +133,7 @@ SQL;
                 }
                 $seen[$clean] = true;
                 $normTags[] = $clean;
-                if (count($normTags) >= 12) {
+                if (count($normTags) >= 18) {
                     break 2;
                 }
             }

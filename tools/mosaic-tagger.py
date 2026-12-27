@@ -18,8 +18,9 @@ import urllib.request
 PROMPT_HU = (
     "Elemezd a képet és válaszolj KIZÁRÓLAG érvényes JSON formátumban magyarul:\n"
     "- category: 'photo' (fénykép), 'screenshot' (képernyőkép) vagy 'document' (dokumentum/számla/jegyzet).\n"
-    "- tags: 5-10 különálló, rövid, kisbetűs magyar címke (tárgyak, állatok, helyszín típusa, napszak, jelenet, dokumentum típusa). Ne fűzz össze több címkét vesszővel egy stringbe, ne ismételj!\n"
-    "- description: 1 rövid, pontos magyar mondat arról, mi látható a képen.\n"
+    "- colors: 1-3 legdominánsabb alapszín magyarul (pl. kék, zöld, fehér, fekete, szürke, barna, sárga, narancs, piros, rózsaszín, lila, arany).\n"
+    "- tags: 8-14 különálló, rövid, kisbetűs magyar címke: konkrét tárgyak, állatok, személyek, helyszín típusa, évszak/napszak/időjárás ÉS bővebb/absztrakt kategóriák, hangulat, stílus (pl. természet, nyaralás, ünnep, nyugodt, vidám, nosztalgikus, színes, sötét, fényes, téli, nyári, városi, otthonos, portré, tájkép, éjszakai). Ne fűzz össze több címkét vesszővel egy stringbe, ne ismételj!\n"
+    "- description: 1-2 rövid, pontos magyar mondat arról, mi látható a képen és milyen a hangulata/fényei.\n"
     "- ocr: minden olvasható szöveg a képről szó szerint (ha nincs szöveg, üres string).\n"
     "Ne találj ki városnevet vagy nem létező szöveget."
 )
@@ -27,8 +28,9 @@ PROMPT_HU = (
 PROMPT_EN = (
     "Analyze the image and reply ONLY with valid JSON in English:\n"
     "- category: 'photo', 'screenshot', or 'document'.\n"
-    "- tags: 5-10 distinct, short, lowercase English tags (objects, animals, place type, time of day, scene, document type). Never join multiple tags with commas in one string and never repeat.\n"
-    "- description: 1 short, accurate English sentence describing what is visible.\n"
+    "- colors: 1-3 dominant base colors (e.g. blue, green, white, black, gray, brown, yellow, orange, red, pink, purple, gold).\n"
+    "- tags: 8-14 distinct, short, lowercase English tags covering concrete objects, animals, people, place type, season/time/weather AND broader/abstract themes, mood, style (e.g. nature, vacation, holiday, calm, cheerful, nostalgic, colorful, dark, bright, winter, summer, urban, cozy, portrait, landscape, night). Never join multiple tags with commas in one string and never repeat.\n"
+    "- description: 1-2 short, accurate English sentences describing what is visible and the mood/lighting.\n"
     "- ocr: all readable text verbatim from the image (empty string if none).\n"
     "Do not invent city names or nonexistent text."
 )
@@ -37,16 +39,22 @@ SCHEMA = {
     "type": "object",
     "properties": {
         "category": {"type": "string", "enum": ["photo", "screenshot", "document"]},
+        "colors": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 3,
+        },
         "tags": {
             "type": "array",
             "items": {"type": "string"},
-            "minItems": 3,
-            "maxItems": 12,
+            "minItems": 6,
+            "maxItems": 15,
         },
         "description": {"type": "string"},
         "ocr": {"type": "string"},
     },
-    "required": ["category", "tags", "description", "ocr"],
+    "required": ["category", "colors", "tags", "description", "ocr"],
 }
 
 STOP_REQUESTED = False
@@ -265,7 +273,16 @@ def main() -> int:
                         if len(warm_times) > 50:
                             warm_times.pop(0)
 
-                    tags = parsed.get("tags") if isinstance(parsed.get("tags"), list) else []
+                    raw_tags = parsed.get("tags") if isinstance(parsed.get("tags"), list) else []
+                    raw_colors = parsed.get("colors") if isinstance(parsed.get("colors"), list) else []
+                    merged_tags: list[str] = []
+                    seen_t: set[str] = set()
+                    for src in (raw_tags, raw_colors):
+                        for item_t in src:
+                            t = str(item_t).strip().lower()
+                            if t and t not in seen_t:
+                                seen_t.add(t)
+                                merged_tags.append(t)
                     cat = str(parsed.get("category") or "photo")
                     desc = str(parsed.get("description") or "")
                     ocr = str(parsed.get("ocr") or "")
@@ -275,7 +292,7 @@ def main() -> int:
                             "id": fid,
                             "mtime": int(it["mtime"]),
                             "category": cat,
-                            "tags": tags,
+                            "tags": merged_tags,
                             "description": desc,
                             "ocr": ocr,
                         }
@@ -287,9 +304,10 @@ def main() -> int:
                     if args.limit > 0:
                         rem = min(rem, max(0, args.limit - processed))
                     eta = fmt_eta(rem * avg)
-                    tag_preview = ", ".join(str(t) for t in tags[:5])
+                    color_preview = ", ".join(str(c).strip().lower() for c in raw_colors[:3])
+                    tag_preview = ", ".join(str(t).strip().lower() for t in raw_tags[:5])
                     print(
-                        f"[{already_idx + len(pending_save)}/{total_imgs}] {dt:.2f}s | ETA {eta} | {cat} | {it['name']} | {tag_preview}",
+                        f"[{already_idx + len(pending_save)}/{total_imgs}] {dt:.2f}s | ETA {eta} | {cat} | {it['name']} | [{color_preview}] {tag_preview}",
                         flush=True,
                     )
 

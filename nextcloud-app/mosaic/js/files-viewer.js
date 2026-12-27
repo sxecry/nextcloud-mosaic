@@ -284,10 +284,30 @@
 
         const video = document.createElement('video');
         video.playsInline = true;
+        video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
         video.preload = 'auto';
 
         const spinner = document.createElement('div');
         spinner.className = 'mosaic-vspinner';
+
+        const bigPlay = document.createElement('button');
+        bigPlay.type = 'button';
+        bigPlay.className = 'mosaic-big-play';
+        bigPlay.textContent = '▶';
+        bigPlay.hidden = true;
+
+        const seekToast = document.createElement('div');
+        seekToast.className = 'mosaic-seek-toast';
+        seekToast.hidden = true;
+        let seekToastTimer = null;
+        const flashSeekToast = (side, text) => {
+            seekToast.className = `mosaic-seek-toast ${side}`;
+            seekToast.textContent = text;
+            seekToast.hidden = false;
+            clearTimeout(seekToastTimer);
+            seekToastTimer = setTimeout(() => { seekToast.hidden = true; }, 650);
+        };
 
         const ctrl = document.createElement('div');
         ctrl.className = 'mosaic-vctrl';
@@ -366,6 +386,8 @@
         ctrl.appendChild(row);
         wrap.appendChild(video);
         wrap.appendChild(spinner);
+        wrap.appendChild(bigPlay);
+        wrap.appendChild(seekToast);
         wrap.appendChild(ctrl);
         d.content.appendChild(wrap);
 
@@ -486,7 +508,9 @@
                 video.src = streamUrlFor(q, pState.seekOffset);
             }
             video.load();
-            video.play().catch(() => {});
+            video.play().catch(() => {
+                if (isAlive()) bigPlay.hidden = false;
+            });
             updateTimeUI();
         };
 
@@ -528,12 +552,14 @@
         };
         const toggleFs = () => {
             if (document.fullscreenElement === wrap) document.exitFullscreen().catch(() => {});
-            else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
+            else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => { if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); });
+            else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
         };
 
-        video.addEventListener('play', () => { playBtn.textContent = '⏸'; scheduleIdleHide(); });
-        video.addEventListener('pause', () => { playBtn.textContent = '▶'; clearTimeout(idleTimer); wrap.classList.remove('idle'); });
-        video.addEventListener('playing', () => { spinner.hidden = true; scheduleIdleHide(); });
+        video.addEventListener('play', () => { playBtn.textContent = '⏸'; bigPlay.hidden = true; scheduleIdleHide(); });
+        video.addEventListener('pause', () => { playBtn.textContent = '▶'; if (!video.seeking) bigPlay.hidden = false; clearTimeout(idleTimer); wrap.classList.remove('idle'); });
+        video.addEventListener('playing', () => { spinner.hidden = true; bigPlay.hidden = true; scheduleIdleHide(); });
+        bigPlay.addEventListener('click', (e) => { e.stopPropagation(); togglePlay(); });
         video.addEventListener('canplay', () => { spinner.hidden = true; });
         video.addEventListener('waiting', () => { spinner.hidden = false; });
         video.addEventListener('timeupdate', updateTimeUI);
@@ -549,8 +575,44 @@
                 spinner.hidden = true;
             }
         });
-        video.addEventListener('click', togglePlay);
-        video.addEventListener('dblclick', toggleFs);
+        let lastTapTime = 0;
+        let lastTapZone = '';
+        let singleTapTimer = null;
+        let touchHandled = false;
+        video.addEventListener('touchend', (e) => {
+            if (!e.changedTouches || !e.changedTouches.length) return;
+            touchHandled = true;
+            setTimeout(() => { touchHandled = false; }, 350);
+            const t = e.changedTouches[0];
+            const rect = video.getBoundingClientRect();
+            const relX = (t.clientX - rect.left) / Math.max(1, rect.width);
+            const zone = relX < 0.33 ? 'left' : (relX > 0.67 ? 'right' : 'center');
+            const now = Date.now();
+            if (now - lastTapTime < 280 && zone === lastTapZone) {
+                clearTimeout(singleTapTimer);
+                lastTapTime = 0;
+                if (zone === 'left') {
+                    seekTo(currentTimeTotal() - 10);
+                    flashSeekToast('left', '⏪ -10s');
+                } else if (zone === 'right') {
+                    seekTo(currentTimeTotal() + 10);
+                    flashSeekToast('right', '⏩ +10s');
+                } else {
+                    toggleFs();
+                }
+                return;
+            }
+            lastTapTime = now;
+            lastTapZone = zone;
+            const wasIdle = wrap.classList.contains('idle');
+            clearTimeout(singleTapTimer);
+            singleTapTimer = setTimeout(() => {
+                if (wasIdle) wakeControls();
+                else togglePlay();
+            }, 240);
+        }, { passive: true });
+        video.addEventListener('click', () => { if (!touchHandled) togglePlay(); });
+        video.addEventListener('dblclick', () => { if (!touchHandled) toggleFs(); });
         playBtn.addEventListener('click', togglePlay);
         muteBtn.addEventListener('click', toggleMute);
         volSlider.addEventListener('input', () => {
@@ -578,6 +640,41 @@
             }
         });
         seek.addEventListener('mouseleave', () => { seekTip.hidden = true; });
+        let touchDragging = false;
+        let dragSec = 0;
+        const updateSeekPreview = (clientX) => {
+            const { ratio, sec } = secFromPointer(clientX);
+            dragSec = sec;
+            seekFill.style.width = `${ratio * 100}%`;
+            seekThumb.style.left = `${ratio * 100}%`;
+            if ((pState.duration || video.duration || 0) > 0) {
+                seekTip.hidden = false;
+                seekTip.style.left = `${ratio * 100}%`;
+                seekTip.textContent = formatDuration(sec);
+            }
+        };
+        seek.addEventListener('touchstart', (e) => {
+            if (!e.touches || !e.touches.length) return;
+            e.stopPropagation();
+            touchDragging = true;
+            clearTimeout(idleTimer);
+            wrap.classList.remove('idle');
+            updateSeekPreview(e.touches[0].clientX);
+        }, { passive: true });
+        seek.addEventListener('touchmove', (e) => {
+            if (!touchDragging || !e.touches || !e.touches.length) return;
+            e.stopPropagation();
+            e.preventDefault();
+            updateSeekPreview(e.touches[0].clientX);
+        }, { passive: false });
+        seek.addEventListener('touchend', (e) => {
+            if (!touchDragging) return;
+            e.stopPropagation();
+            touchDragging = false;
+            seekTip.hidden = true;
+            if ((pState.duration || video.duration || 0) > 0) seekTo(dragSec);
+            scheduleIdleHide();
+        }, { passive: true });
         seek.addEventListener('click', (e) => {
             e.stopPropagation();
             const { sec } = secFromPointer(e.clientX);
@@ -685,7 +782,10 @@
     }
 
     function renderImage(item) {
-        const viewUrl = item.viewUrl || getMediaUrl(item);
+        const rawViewUrl = item.viewUrl || getMediaUrl(item);
+        const viewUrl = (!item.isVideo && item.viewUrl && Math.min(window.innerWidth, window.innerHeight) <= 768)
+            ? rawViewUrl.replace('?w=2560', '?w=1280')
+            : rawViewUrl;
         const stack = document.createElement('div');
         stack.className = 'mosaic-img-stack';
 

@@ -2,12 +2,32 @@
 .mosaic-lightbox {
     position: fixed;
     inset: 0;
+    height: 100dvh;
     z-index: 100000 !important;
     background: rgba(8, 10, 14, 0.97);
     display: flex;
     flex-direction: column;
     color: #fff;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    padding-top: env(safe-area-inset-top);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+    padding-bottom: env(safe-area-inset-bottom);
+    box-sizing: border-box;
+    overscroll-behavior: contain;
+}
+
+.mosaic-lightbox.chrome-hidden .mosaic-lb-top,
+.mosaic-lightbox.chrome-hidden .mosaic-lb-sharebar,
+.mosaic-lightbox.chrome-hidden .mosaic-lb-nav {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.mosaic-lightbox .mosaic-lb-top,
+.mosaic-lightbox .mosaic-lb-sharebar,
+.mosaic-lightbox .mosaic-lb-nav {
+    transition: opacity 0.18s ease;
 }
 
 .mosaic-lightbox[hidden] {
@@ -198,6 +218,54 @@
 .mosaic-img-hi.ready {
     opacity: 1;
 }
+
+.mosaic-img-hi.zoomed {
+    touch-action: none;
+    cursor: grab;
+    transform-origin: center center;
+}
+
+.mosaic-big-play {
+    position: absolute;
+    width: 68px;
+    height: 68px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.85);
+    background: rgba(10, 12, 16, 0.72);
+    backdrop-filter: blur(4px);
+    color: #fff;
+    font-size: 26px;
+    line-height: 1;
+    padding: 0 0 0 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    z-index: 4;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+    margin: 0;
+}
+
+.mosaic-big-play[hidden] {
+    display: none;
+}
+
+.mosaic-seek-toast {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 700;
+    padding: 8px 14px;
+    border-radius: 999px;
+    pointer-events: none;
+    z-index: 6;
+}
+
+.mosaic-seek-toast.left { left: 14%; }
+.mosaic-seek-toast.right { right: 14%; }
 
 .mosaic-lb-nav {
     position: absolute;
@@ -439,4 +507,92 @@
     cursor: pointer;
     margin: 0;
     height: 28px;
+}
+
+@media (hover: none), (pointer: coarse) {
+    .mosaic-vol {
+        display: none;
+    }
+    .mosaic-seek {
+        height: 32px;
+        touch-action: none;
+    }
+    .mosaic-seek-track {
+        height: 6px;
+    }
+    .mosaic-seek-thumb {
+        width: 16px;
+        height: 16px;
+    }
+    .mosaic-vbtn {
+        min-width: 40px;
+        min-height: 40px;
+        font-size: 18px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .mosaic-qselect {
+        height: 36px;
+        font-size: 13px;
+        padding: 4px 10px;
+    }
+}
+
+@media (max-width: 720px) {
+    .mosaic-lb-top {
+        padding: 8px 10px;
+        gap: 6px;
+    }
+    .mosaic-lb-info {
+        flex: 1 1 100%;
+    }
+    .mosaic-lb-name {
+        font-size: 14px;
+    }
+    .mosaic-lb-meta {
+        font-size: 11px;
+    }
+    .mosaic-lb-actions {
+        width: 100%;
+        justify-content: space-between;
+        gap: 6px;
+    }
+    .mosaic-lb-actions .mosaic-btn {
+        min-height: 38px;
+        padding: 6px 10px;
+        font-size: 12px;
+        flex: 1 1 auto;
+        justify-content: center;
+    }
+    .mosaic-lb-actions .mosaic-btn-close {
+        flex: 0 0 auto;
+        min-width: 40px;
+    }
+    .mosaic-lb-sharebar {
+        padding: 6px 10px;
+        gap: 6px;
+    }
+    .mosaic-lb-sharebar input {
+        font-size: 16px;
+        min-width: 0;
+    }
+    .mosaic-lb-stage {
+        padding: 0;
+        touch-action: pan-y;
+    }
+    .mosaic-lb-nav {
+        display: none;
+    }
+    .mosaic-vctrl {
+        padding: 20px 10px calc(10px + env(safe-area-inset-bottom));
+        gap: 4px;
+    }
+    .mosaic-vleft,
+    .mosaic-vright {
+        gap: 4px;
+    }
+    .mosaic-vtime {
+        font-size: 11px;
+    }
 }

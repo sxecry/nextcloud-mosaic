@@ -732,24 +732,30 @@
     }
 
     function computeLayout() {
-        const minW = MIN_TILE[state.tileSizeKey] || 215;
-        const containerW = Math.max(200, (grid.clientWidth || root.clientWidth || window.innerWidth || 1200) - GRID_PAD_X * 2);
-        const cols = Math.max(1, Math.floor((containerW + GRID_GAP) / (minW + GRID_GAP)));
-        const tileSize = Math.floor((containerW - GRID_GAP * (cols - 1)) / cols);
-        const rowPitch = tileSize + GRID_GAP;
+        const rawW = grid.clientWidth || root.clientWidth || window.innerWidth || 1200;
+        const isMobile = rawW <= 640;
+        const gap = isMobile ? 3 : GRID_GAP;
+        const padX = isMobile ? 4 : GRID_PAD_X;
+        const padTop = isMobile ? 6 : GRID_PAD_TOP;
+        const minMap = isMobile ? { s: 82, m: 112, l: 168 } : MIN_TILE;
+        const minW = minMap[state.tileSizeKey] || (isMobile ? 112 : 215);
+        const containerW = Math.max(200, rawW - padX * 2);
+        const cols = Math.max(1, Math.floor((containerW + gap) / (minW + gap)));
+        const tileSize = Math.floor((containerW - gap * (cols - 1)) / cols);
+        const rowPitch = tileSize + gap;
         const totalRows = state.total > 0 ? Math.ceil(state.total / cols) : 0;
-        const totalHeight = totalRows > 0 ? (GRID_PAD_TOP + totalRows * rowPitch + GRID_PAD_TOP) : 0;
-        state.layout = { cols, tileSize, rowPitch, totalRows, totalHeight };
+        const totalHeight = totalRows > 0 ? (padTop + totalRows * rowPitch + padTop) : 0;
+        state.layout = { cols, tileSize, rowPitch, totalRows, totalHeight, gap, padX, padTop };
         grid.classList.add('virtual');
         grid.style.height = `${totalHeight}px`;
     }
 
     function positionTile(el, idx) {
-        const { cols, tileSize, rowPitch } = state.layout;
+        const { cols, tileSize, rowPitch, gap, padX, padTop } = state.layout;
         const row = Math.floor(idx / cols);
         const col = idx % cols;
-        const x = GRID_PAD_X + col * (tileSize + GRID_GAP);
-        const y = GRID_PAD_TOP + row * rowPitch;
+        const x = padX + col * (tileSize + gap);
+        const y = padTop + row * rowPitch;
         el.style.width = `${tileSize}px`;
         el.style.height = `${tileSize}px`;
         el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
@@ -1036,10 +1042,31 @@
 
         const video = document.createElement('video');
         video.playsInline = true;
+        video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
         video.preload = 'auto';
 
         const spinner = document.createElement('div');
         spinner.className = 'mosaic-vspinner';
+
+        const bigPlay = document.createElement('button');
+        bigPlay.type = 'button';
+        bigPlay.className = 'mosaic-big-play';
+        bigPlay.textContent = '▶';
+        bigPlay.hidden = true;
+        bigPlay.setAttribute('aria-label', T.playPause);
+
+        const seekToast = document.createElement('div');
+        seekToast.className = 'mosaic-seek-toast';
+        seekToast.hidden = true;
+        let seekToastTimer = null;
+        const flashSeekToast = (side, text) => {
+            seekToast.className = `mosaic-seek-toast ${side}`;
+            seekToast.textContent = text;
+            seekToast.hidden = false;
+            clearTimeout(seekToastTimer);
+            seekToastTimer = setTimeout(() => { seekToast.hidden = true; }, 650);
+        };
 
         const ctrl = document.createElement('div');
         ctrl.className = 'mosaic-vctrl';
@@ -1124,6 +1151,8 @@
 
         wrap.appendChild(video);
         wrap.appendChild(spinner);
+        wrap.appendChild(bigPlay);
+        wrap.appendChild(seekToast);
         wrap.appendChild(ctrl);
         lbContent.appendChild(wrap);
 
@@ -1241,7 +1270,9 @@
                 video.src = streamUrlFor(q, pState.seekOffset);
             }
             video.load();
-            video.play().catch(() => {});
+            video.play().catch(() => {
+                if (isAlive()) bigPlay.hidden = false;
+            });
             updateTimeUI();
         };
 
@@ -1300,22 +1331,33 @@
             if (document.fullscreenElement === wrap) {
                 document.exitFullscreen().catch(() => {});
             } else if (wrap.requestFullscreen) {
-                wrap.requestFullscreen().catch(() => {});
+                wrap.requestFullscreen().catch(() => {
+                    if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+                });
+            } else if (video.webkitEnterFullscreen) {
+                video.webkitEnterFullscreen();
             }
         };
 
         video.addEventListener('play', () => {
             playBtn.textContent = '⏸';
+            bigPlay.hidden = true;
             scheduleIdleHide();
         });
         video.addEventListener('pause', () => {
             playBtn.textContent = '▶';
+            if (!video.seeking) bigPlay.hidden = false;
             clearTimeout(idleTimer);
             wrap.classList.remove('idle');
         });
         video.addEventListener('playing', () => {
             spinner.hidden = true;
+            bigPlay.hidden = true;
             scheduleIdleHide();
+        });
+        bigPlay.addEventListener('click', (e) => {
+            e.stopPropagation();
+            togglePlay();
         });
         video.addEventListener('canplay', () => { spinner.hidden = true; });
         video.addEventListener('waiting', () => { spinner.hidden = false; });
@@ -1332,8 +1374,47 @@
                 spinner.hidden = true;
             }
         });
-        video.addEventListener('click', togglePlay);
-        video.addEventListener('dblclick', toggleFs);
+        let lastTapTime = 0;
+        let lastTapZone = '';
+        let singleTapTimer = null;
+        let touchHandled = false;
+        video.addEventListener('touchend', (e) => {
+            if (!e.changedTouches || !e.changedTouches.length) return;
+            touchHandled = true;
+            setTimeout(() => { touchHandled = false; }, 350);
+            const t = e.changedTouches[0];
+            const rect = video.getBoundingClientRect();
+            const relX = (t.clientX - rect.left) / Math.max(1, rect.width);
+            const zone = relX < 0.33 ? 'left' : (relX > 0.67 ? 'right' : 'center');
+            const now = Date.now();
+            if (now - lastTapTime < 280 && zone === lastTapZone) {
+                clearTimeout(singleTapTimer);
+                lastTapTime = 0;
+                if (zone === 'left') {
+                    seekTo(currentTimeTotal() - 10);
+                    flashSeekToast('left', '⏪ -10s');
+                } else if (zone === 'right') {
+                    seekTo(currentTimeTotal() + 10);
+                    flashSeekToast('right', '⏩ +10s');
+                } else {
+                    toggleFs();
+                }
+                return;
+            }
+            lastTapTime = now;
+            lastTapZone = zone;
+            const wasIdle = wrap.classList.contains('idle');
+            clearTimeout(singleTapTimer);
+            singleTapTimer = setTimeout(() => {
+                if (wasIdle) {
+                    wakeControls();
+                } else {
+                    togglePlay();
+                }
+            }, 240);
+        }, { passive: true });
+        video.addEventListener('click', () => { if (!touchHandled) togglePlay(); });
+        video.addEventListener('dblclick', () => { if (!touchHandled) toggleFs(); });
         playBtn.addEventListener('click', togglePlay);
         muteBtn.addEventListener('click', toggleMute);
         volSlider.addEventListener('input', () => {
@@ -1363,6 +1444,41 @@
             }
         });
         seek.addEventListener('mouseleave', () => { seekTip.hidden = true; });
+        let touchDragging = false;
+        let dragSec = 0;
+        const updateSeekPreview = (clientX) => {
+            const { ratio, sec } = secFromPointer(clientX);
+            dragSec = sec;
+            seekFill.style.width = `${ratio * 100}%`;
+            seekThumb.style.left = `${ratio * 100}%`;
+            if ((pState.duration || video.duration || 0) > 0) {
+                seekTip.hidden = false;
+                seekTip.style.left = `${ratio * 100}%`;
+                seekTip.textContent = formatDuration(sec);
+            }
+        };
+        seek.addEventListener('touchstart', (e) => {
+            if (!e.touches || !e.touches.length) return;
+            e.stopPropagation();
+            touchDragging = true;
+            clearTimeout(idleTimer);
+            wrap.classList.remove('idle');
+            updateSeekPreview(e.touches[0].clientX);
+        }, { passive: true });
+        seek.addEventListener('touchmove', (e) => {
+            if (!touchDragging || !e.touches || !e.touches.length) return;
+            e.stopPropagation();
+            e.preventDefault();
+            updateSeekPreview(e.touches[0].clientX);
+        }, { passive: false });
+        seek.addEventListener('touchend', (e) => {
+            if (!touchDragging) return;
+            e.stopPropagation();
+            touchDragging = false;
+            seekTip.hidden = true;
+            if ((pState.duration || video.duration || 0) > 0) seekTo(dragSec);
+            scheduleIdleHide();
+        }, { passive: true });
         seek.addEventListener('click', (e) => {
             e.stopPropagation();
             const { sec } = secFromPointer(e.clientX);
@@ -1537,7 +1653,7 @@
         if (item.isVideo) {
             state.playerCtrl = mountYouTubePlayer(item, currentIndex);
         } else {
-            const viewUrl = item.viewUrl || mediaUrl;
+            const viewUrl = getOptimalViewUrl(item, false);
             const tile = state.tileMap.get(item.id);
             const tileImg = tile ? tile.querySelector('img.loaded') : null;
 
@@ -1547,6 +1663,69 @@
             const hi = document.createElement('img');
             hi.className = 'mosaic-img-hi';
             hi.alt = item.name;
+
+            resetImgZoom();
+            const applyZoomTransform = () => {
+                if (imgZoomState.scale <= 1) {
+                    hi.style.transform = '';
+                    hi.classList.remove('zoomed');
+                } else {
+                    hi.style.transform = `translate3d(${imgZoomState.x}px, ${imgZoomState.y}px, 0) scale(${imgZoomState.scale})`;
+                    hi.classList.add('zoomed');
+                }
+            };
+            let lastImgTap = 0;
+            let tapTimer = null;
+            let panStart = null;
+            hi.addEventListener('touchstart', (e) => {
+                if (e.touches.length === 1 && imgZoomState.scale > 1) {
+                    panStart = {
+                        x: e.touches[0].clientX - imgZoomState.x,
+                        y: e.touches[0].clientY - imgZoomState.y,
+                    };
+                } else {
+                    panStart = null;
+                }
+            }, { passive: true });
+            hi.addEventListener('touchmove', (e) => {
+                if (panStart && e.touches.length === 1 && imgZoomState.scale > 1) {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    imgZoomState.x = e.touches[0].clientX - panStart.x;
+                    imgZoomState.y = e.touches[0].clientY - panStart.y;
+                    applyZoomTransform();
+                }
+            }, { passive: false });
+            hi.addEventListener('touchend', (e) => {
+                if (panStart) {
+                    panStart = null;
+                    return;
+                }
+                if (e.changedTouches.length !== 1) return;
+                const now = Date.now();
+                if (now - lastImgTap < 280) {
+                    clearTimeout(tapTimer);
+                    lastImgTap = 0;
+                    if (imgZoomState.scale > 1) {
+                        resetImgZoom();
+                    } else {
+                        imgZoomState.scale = 2;
+                        imgZoomState.x = 0;
+                        imgZoomState.y = 0;
+                        lb.classList.add('chrome-hidden');
+                        const fullUrl = getOptimalViewUrl(item, true);
+                        if (fullUrl && hi.src !== fullUrl && item.viewUrl) hi.src = fullUrl;
+                    }
+                    applyZoomTransform();
+                } else {
+                    lastImgTap = now;
+                    tapTimer = setTimeout(() => {
+                        if (imgZoomState.scale <= 1) {
+                            lb.classList.toggle('chrome-hidden');
+                        }
+                    }, 260);
+                }
+            }, { passive: true });
 
             let low = null;
             const lowSrc = (tileImg && tileImg.src) || item.thumbUrl || '';
@@ -1661,6 +1840,19 @@
         [next, findVisibleIndex(index, -1), next2].forEach(preloadNeighbor);
     }
 
+    function getOptimalViewUrl(item, forceFull) {
+        const raw = item.viewUrl || getMediaUrl(item);
+        if (!forceFull && item.viewUrl && Math.min(window.innerWidth, window.innerHeight) <= 768) {
+            return raw.replace('?w=2560', '?w=1280');
+        }
+        return raw;
+    }
+
+    let imgZoomState = { scale: 1, x: 0, y: 0 };
+    function resetImgZoom() {
+        imgZoomState = { scale: 1, x: 0, y: 0 };
+    }
+
     function openLightbox(index) {
         const item = state.itemByIndex.get(index);
         if (!item) return;
@@ -1669,6 +1861,8 @@
         state.standalonePrevId = null;
         state.standaloneNextId = null;
         state.lbIndex = index;
+        resetImgZoom();
+        lb.classList.remove('chrome-hidden');
         lb.hidden = false;
         document.body.style.overflow = 'hidden';
         setUrlItem(item.id, wasClosed);
@@ -1710,6 +1904,8 @@
 
     function closeLightbox(skipUrlClear) {
         teardownPlayer();
+        resetImgZoom();
+        lb.classList.remove('chrome-hidden');
         lb.hidden = true;
         state.lbIndex = -1;
         state.standaloneItem = null;
@@ -1869,8 +2065,12 @@
     });
 
     lb.addEventListener('touchstart', (e) => {
+        if (imgZoomState.scale > 1) {
+            touchStart = null;
+            return;
+        }
         // Sliders and buttons keep their own gestures; a second finger means pinch zoom
-        const onControls = e.target.closest && e.target.closest('.mosaic-vctrl, .mosaic-lb-top, .mosaic-lb-sharebar');
+        const onControls = e.target.closest && e.target.closest('.mosaic-vctrl, .mosaic-lb-top, .mosaic-lb-sharebar, .mosaic-lb-ai, .mosaic-seek');
         touchStart = e.touches.length === 1 && !onControls
             ? { x: e.touches[0].clientX, y: e.touches[0].clientY }
             : null;
@@ -1878,10 +2078,14 @@
     lb.addEventListener('touchend', (e) => {
         const start = touchStart;
         touchStart = null;
-        if (!start || !e.changedTouches.length) return;
+        if (!start || !e.changedTouches.length || imgZoomState.scale > 1) return;
         const dx = e.changedTouches[0].clientX - start.x;
         const dy = e.changedTouches[0].clientY - start.y;
-        if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.5) stepLightbox(dx < 0 ? 1 : -1);
+        if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+            stepLightbox(dx < 0 ? 1 : -1);
+        } else if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.5) {
+            closeLightbox(false);
+        }
     }, { passive: true });
 
     document.addEventListener('keydown', (e) => {

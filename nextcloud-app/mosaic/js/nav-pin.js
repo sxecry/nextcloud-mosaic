@@ -67,6 +67,14 @@
         const label = document.createElement('span');
         label.textContent = isHu ? 'Mozaik' : 'Mosaic';
 
+        const applyCompact = () => {
+            const narrow = window.innerWidth <= 640;
+            label.style.display = narrow ? 'none' : '';
+            link.style.padding = narrow ? '0 8px' : '0 10px';
+        };
+        applyCompact();
+        window.addEventListener('resize', applyCompact, { passive: true });
+
         link.appendChild(icon);
         link.appendChild(label);
         headerStart.appendChild(link);

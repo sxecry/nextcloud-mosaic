@@ -123,7 +123,10 @@
     if (!stage) return;
 
     if (!item.isVideo) {
-        const displayUrl = item.viewUrl || item.rawUrl;
+        const isSmallScreen = Math.min(window.innerWidth, window.innerHeight) <= 768;
+        const displayUrl = (isSmallScreen && item.viewUrl)
+            ? item.viewUrl.replace('?w=2560', '?w=1280')
+            : (item.viewUrl || item.rawUrl);
         const stack = document.createElement('div');
         stack.className = 'mosaic-img-stack';
 
@@ -190,6 +193,8 @@
 
     const video = document.createElement('video');
     video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
     video.preload = 'none';
     if (item.thumbUrl) {
         video.poster = item.thumbUrl;
@@ -285,9 +290,22 @@
     row.appendChild(right);
     ctrl.appendChild(seek);
     ctrl.appendChild(row);
+    const seekToast = document.createElement('div');
+    seekToast.className = 'mosaic-seek-toast';
+    seekToast.hidden = true;
+    let seekToastTimer = null;
+    const flashSeekToast = (side, text) => {
+        seekToast.className = `mosaic-seek-toast ${side}`;
+        seekToast.textContent = text;
+        seekToast.hidden = false;
+        clearTimeout(seekToastTimer);
+        seekToastTimer = setTimeout(() => { seekToast.hidden = true; }, 650);
+    };
+
     wrap.appendChild(video);
     wrap.appendChild(spinner);
     wrap.appendChild(bigPlay);
+    wrap.appendChild(seekToast);
     wrap.appendChild(ctrl);
     stage.appendChild(wrap);
 
@@ -461,7 +479,8 @@
     };
     const toggleFs = () => {
         if (document.fullscreenElement === wrap) document.exitFullscreen().catch(() => {});
-        else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
+        else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => { if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); });
+        else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
     };
 
     video.addEventListener('play', () => {
@@ -495,8 +514,44 @@
             spinner.hidden = true;
         }
     });
-    video.addEventListener('click', togglePlay);
-    video.addEventListener('dblclick', toggleFs);
+    let lastTapTime = 0;
+    let lastTapZone = '';
+    let singleTapTimer = null;
+    let touchHandled = false;
+    video.addEventListener('touchend', (e) => {
+        if (!e.changedTouches || !e.changedTouches.length) return;
+        touchHandled = true;
+        setTimeout(() => { touchHandled = false; }, 350);
+        const t = e.changedTouches[0];
+        const rect = video.getBoundingClientRect();
+        const relX = (t.clientX - rect.left) / Math.max(1, rect.width);
+        const zone = relX < 0.33 ? 'left' : (relX > 0.67 ? 'right' : 'center');
+        const now = Date.now();
+        if (now - lastTapTime < 280 && zone === lastTapZone) {
+            clearTimeout(singleTapTimer);
+            lastTapTime = 0;
+            if (zone === 'left') {
+                seekTo(currentTimeTotal() - 10);
+                flashSeekToast('left', '⏪ -10s');
+            } else if (zone === 'right') {
+                seekTo(currentTimeTotal() + 10);
+                flashSeekToast('right', '⏩ +10s');
+            } else {
+                toggleFs();
+            }
+            return;
+        }
+        lastTapTime = now;
+        lastTapZone = zone;
+        const wasIdle = wrap.classList.contains('idle');
+        clearTimeout(singleTapTimer);
+        singleTapTimer = setTimeout(() => {
+            if (wasIdle) wakeControls();
+            else togglePlay();
+        }, 240);
+    }, { passive: true });
+    video.addEventListener('click', () => { if (!touchHandled) togglePlay(); });
+    video.addEventListener('dblclick', () => { if (!touchHandled) toggleFs(); });
     bigPlay.addEventListener('click', (e) => {
         e.stopPropagation();
         togglePlay();
@@ -529,6 +584,41 @@
         }
     });
     seek.addEventListener('mouseleave', () => { seekTip.hidden = true; });
+    let touchDragging = false;
+    let dragSec = 0;
+    const updateSeekPreview = (clientX) => {
+        const { ratio, sec } = secFromPointer(clientX);
+        dragSec = sec;
+        seekFill.style.width = `${ratio * 100}%`;
+        seekThumb.style.left = `${ratio * 100}%`;
+        if ((pState.duration || video.duration || 0) > 0) {
+            seekTip.hidden = false;
+            seekTip.style.left = `${ratio * 100}%`;
+            seekTip.textContent = formatDuration(sec);
+        }
+    };
+    seek.addEventListener('touchstart', (e) => {
+        if (!e.touches || !e.touches.length) return;
+        e.stopPropagation();
+        touchDragging = true;
+        clearTimeout(idleTimer);
+        wrap.classList.remove('idle');
+        updateSeekPreview(e.touches[0].clientX);
+    }, { passive: true });
+    seek.addEventListener('touchmove', (e) => {
+        if (!touchDragging || !e.touches || !e.touches.length) return;
+        e.stopPropagation();
+        e.preventDefault();
+        updateSeekPreview(e.touches[0].clientX);
+    }, { passive: false });
+    seek.addEventListener('touchend', (e) => {
+        if (!touchDragging) return;
+        e.stopPropagation();
+        touchDragging = false;
+        seekTip.hidden = true;
+        if ((pState.duration || video.duration || 0) > 0) seekTo(dragSec);
+        scheduleIdleHide();
+    }, { passive: true });
     seek.addEventListener('click', (e) => {
         e.stopPropagation();
         const { sec } = secFromPointer(e.clientX);

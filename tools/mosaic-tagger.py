@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import os
 import re
@@ -67,7 +68,27 @@ def _on_signal(signum, _frame):
     print(f"\n[signal {signum}] Flushing pending results and stopping cleanly...", flush=True)
 
 
-def http_json(url: str, method: str = "GET", body: dict | None = None, headers: dict | None = None, timeout: int = 30) -> dict:
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
+TRANSIENT_EXC = (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException)
+
+
+def _sleep_interruptible(seconds: float) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not STOP_REQUESTED:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(0.5, rem))
+
+
+def http_json(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    headers: dict | None = None,
+    timeout: int = 30,
+    retries: int = 1,
+) -> dict:
     hdrs = {"Accept": "application/json"}
     if headers:
         hdrs.update(headers)
@@ -75,15 +96,47 @@ def http_json(url: str, method: str = "GET", body: dict | None = None, headers: 
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         hdrs["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    max_attempts = max(1, retries)
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_HTTP_STATUSES or attempt >= max_attempts or STOP_REQUESTED:
+                raise
+            delay = min(30, 2 ** attempt)
+            print(f"[RETRY {attempt}/{max_attempts}] {method} {url}: {exc} (waiting {delay}s)", flush=True)
+            _sleep_interruptible(delay)
+        except TRANSIENT_EXC as exc:
+            if attempt >= max_attempts or STOP_REQUESTED:
+                raise
+            delay = min(30, 2 ** attempt)
+            print(f"[RETRY {attempt}/{max_attempts}] {method} {url}: {exc} (waiting {delay}s)", flush=True)
+            _sleep_interruptible(delay)
+    raise RuntimeError(f"Unreachable retry loop for {method} {url}")
 
 
-def download_bytes(url: str, timeout: int = 30) -> bytes:
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+def download_bytes(url: str, timeout: int = 30, retries: int = 3) -> bytes:
+    max_attempts = max(1, retries)
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_HTTP_STATUSES or attempt >= max_attempts or STOP_REQUESTED:
+                raise
+            delay = min(30, 2 ** attempt)
+            print(f"[RETRY {attempt}/{max_attempts}] GET {url}: {exc} (waiting {delay}s)", flush=True)
+            _sleep_interruptible(delay)
+        except TRANSIENT_EXC as exc:
+            if attempt >= max_attempts or STOP_REQUESTED:
+                raise
+            delay = min(30, 2 ** attempt)
+            print(f"[RETRY {attempt}/{max_attempts}] GET {url}: {exc} (waiting {delay}s)", flush=True)
+            _sleep_interruptible(delay)
+    raise RuntimeError(f"Unreachable retry loop for GET {url}")
 
 
 def unload_all_ollama(ollama_url: str) -> None:
@@ -225,6 +278,7 @@ def flush_results(nc_url: str, token: str, model: str, pending_save: list[dict],
             "items": pending_save,
         },
         timeout=30,
+        retries=6,
     )
     saved = int(resp.get("saved") or 0)
     pending_save.clear()
@@ -268,6 +322,7 @@ def main() -> int:
     saved_total = 0
     failed = 0
     gpu_checked = False
+    pending_failures = 0
     t_start = time.monotonic()
     warm_times: list[float] = []
 
@@ -278,7 +333,23 @@ def main() -> int:
 
             fetch_n = 50 if args.limit == 0 else min(50, max(1, args.limit - processed))
             qs = urllib.parse.urlencode({"user": args.user, "limit": fetch_n})
-            data = http_json(f"{nc_url}/apps/mosaic/api/ai/pending?{qs}", headers=auth_hdr, timeout=30)
+            try:
+                data = http_json(
+                    f"{nc_url}/apps/mosaic/api/ai/pending?{qs}",
+                    headers=auth_hdr,
+                    timeout=30,
+                    retries=6,
+                )
+                pending_failures = 0
+            except Exception as exc:
+                if STOP_REQUESTED:
+                    break
+                pending_failures += 1
+                if pending_failures >= 5:
+                    raise
+                print(f"[WARN] /api/ai/pending failed ({pending_failures}/5): {exc}; sleeping 30s...", flush=True)
+                _sleep_interruptible(30)
+                continue
             stats = data.get("stats") or {}
             total_imgs = int(stats.get("total") or 0)
             already_idx = int(stats.get("indexed") or 0)
@@ -370,8 +441,9 @@ def main() -> int:
                     )
 
                     if len(pending_save) >= max(1, args.batch_size):
-                        saved_total += flush_results(nc_url, args.token, args.model, pending_save, sync_tags)
-                        already_idx += args.batch_size
+                        saved = flush_results(nc_url, args.token, args.model, pending_save, sync_tags)
+                        saved_total += saved
+                        already_idx += saved
 
         if pending_save:
             saved_total += flush_results(nc_url, args.token, args.model, pending_save, sync_tags)

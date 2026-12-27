@@ -19,8 +19,8 @@
         hiddenBadge: 'Rejtett elem',
         unhide: 'Homályosítás feloldása',
         hide: 'Kép homályosítása / elrejtése',
-        hideShort: '👁 Elrejtés',
-        unhideShort: '🙈 Rejtés feloldása',
+        hideShort: '👁',
+        unhideShort: '🙈',
         hiddenOn: (s) => `👁 Rejtettek: be${s}`,
         hiddenOff: (s) => `🙈 Rejtettek: ki${s}`,
         itemHidden: 'Kép homályosítva / rejtve.',
@@ -33,15 +33,16 @@
         shareRemoved: 'Publikus megosztás törölve.',
         deleteError: 'Hiba törlés közben: ',
         errorPrefix: 'Hiba: ',
-        btnCopyLink: '🔗 Link másolása',
-        btnPublicShare: '🔗 Publikus megosztás',
+        btnCopyLink: '🔗',
+        btnPublicShare: '🔗',
         playPause: 'Lejátszás / Szünet (Space)',
         mute: 'Némítás (M)',
         quality: 'Felbontás',
         fullscreen: 'Teljes képernyő (F)',
         original: 'Eredeti',
         vaapiSwitched: 'Hardveres VA-API streamre váltva',
-        ocrBtn: '📝 Szöveg',
+        ocrBtn: '📝',
+        ocrTitle: 'Felismert szöveg (OCR)',
         ocrCopied: 'Szöveg vágólapra másolva!',
     } : {
         files: 'files',
@@ -54,8 +55,8 @@
         hiddenBadge: 'Hidden item',
         unhide: 'Unblur / unhide',
         hide: 'Blur / hide item',
-        hideShort: '👁 Hide',
-        unhideShort: '🙈 Unhide',
+        hideShort: '👁',
+        unhideShort: '🙈',
         hiddenOn: (s) => `👁 Hidden: on${s}`,
         hiddenOff: (s) => `🙈 Hidden: off${s}`,
         itemHidden: 'Item blurred / hidden.',
@@ -68,15 +69,16 @@
         shareRemoved: 'Public share removed.',
         deleteError: 'Failed to remove share: ',
         errorPrefix: 'Error: ',
-        btnCopyLink: '🔗 Copy link',
-        btnPublicShare: '🔗 Public share',
+        btnCopyLink: '🔗',
+        btnPublicShare: '🔗',
         playPause: 'Play / Pause (Space)',
         mute: 'Mute (M)',
         quality: 'Quality',
         fullscreen: 'Fullscreen (F)',
         original: 'Original',
         vaapiSwitched: 'Switched to hardware VA-API stream',
-        ocrBtn: '📝 Text',
+        ocrBtn: '📝',
+        ocrTitle: 'Detected text (OCR)',
         ocrCopied: 'Text copied to clipboard!',
     };
 
@@ -422,7 +424,7 @@
                         closeLightbox();
                     }
                 } else if (lbHideBtn) {
-                    lbHideBtn.textContent = item.hidden ? T.unhideShort : T.hideShort;
+                    updateLbHideBtn(item);
                 }
             } else if (state.lbIndex >= 0) {
                 lbPrev.disabled = state.lbIndex <= 0;
@@ -989,17 +991,33 @@
         }
     }
 
+    function updateLbHideBtn(item) {
+        if (!lbHideBtn) return;
+        const hidden = Boolean(item && item.hidden);
+        lbHideBtn.textContent = hidden ? T.unhideShort : T.hideShort;
+        const label = hidden ? T.unhide : T.hide;
+        lbHideBtn.title = label;
+        lbHideBtn.setAttribute('aria-label', label);
+        lbHideBtn.classList.toggle('is-flagged', hidden);
+    }
+
     function renderShareBar(item) {
         if (item.shareUrl) {
             lbShareBar.hidden = false;
             lbShareUrl.value = item.shareUrl;
             lbOpen.href = item.shareUrl;
             lbShareBtn.textContent = T.btnCopyLink;
+            lbShareBtn.title = T.copyPublic;
+            lbShareBtn.setAttribute('aria-label', T.copyPublic);
+            lbShareBtn.classList.add('is-shared');
         } else {
             lbShareBar.hidden = true;
             lbShareUrl.value = '';
             lbOpen.removeAttribute('href');
             lbShareBtn.textContent = T.btnPublicShare;
+            lbShareBtn.title = T.createPublic;
+            lbShareBtn.setAttribute('aria-label', T.createPublic);
+            lbShareBtn.classList.remove('is-shared');
         }
     }
 
@@ -1586,6 +1604,7 @@
         renderShareBar(item);
         if (lbAi) {
             lbAi.innerHTML = '';
+            lbAi.classList.remove('ocr-open');
             const ai = item.ai;
             const hasTags = ai && Array.isArray(ai.tags) && ai.tags.length > 0;
             const hasDesc = ai && typeof ai.description === 'string' && ai.description.trim() !== '';
@@ -1598,7 +1617,8 @@
                         const btn = document.createElement('button');
                         btn.type = 'button';
                         btn.className = 'mosaic-ai-tag';
-                        btn.textContent = `#${tag}`;
+                        btn.textContent = tag;
+                        btn.title = tag;
                         btn.addEventListener('click', (e) => {
                             e.stopPropagation();
                             closeLightbox();
@@ -1611,17 +1631,21 @@
                     lbAi.appendChild(tagsWrap);
                 }
                 if (hasDesc) {
+                    const descText = ai.description.trim();
                     const descEl = document.createElement('span');
                     descEl.className = 'mosaic-ai-desc';
-                    descEl.textContent = ai.description.trim();
+                    descEl.textContent = descText;
+                    descEl.title = descText;
                     lbAi.appendChild(descEl);
                 }
                 if (hasOcr) {
                     const ocrText = ai.ocr.trim();
                     const ocrBtn = document.createElement('button');
                     ocrBtn.type = 'button';
-                    ocrBtn.className = 'mosaic-btn mosaic-btn-small mosaic-ai-ocr-btn';
+                    ocrBtn.className = 'mosaic-btn mosaic-btn-icon mosaic-ai-ocr-btn';
                     ocrBtn.textContent = T.ocrBtn;
+                    ocrBtn.title = T.ocrTitle;
+                    ocrBtn.setAttribute('aria-label', T.ocrTitle);
                     const ocrBox = document.createElement('pre');
                     ocrBox.className = 'mosaic-ai-ocr-box';
                     ocrBox.textContent = ocrText;
@@ -1629,6 +1653,7 @@
                     ocrBtn.addEventListener('click', (e) => {
                         e.stopPropagation();
                         ocrBox.hidden = !ocrBox.hidden;
+                        lbAi.classList.toggle('ocr-open', !ocrBox.hidden);
                     });
                     ocrBox.addEventListener('click', async (e) => {
                         e.stopPropagation();
@@ -1643,9 +1668,7 @@
                 lbAi.hidden = true;
             }
         }
-        if (lbHideBtn) {
-            lbHideBtn.textContent = item.hidden ? T.unhideShort : T.hideShort;
-        }
+        updateLbHideBtn(item);
         teardownPlayer();
 
         const mediaUrl = getMediaUrl(item);

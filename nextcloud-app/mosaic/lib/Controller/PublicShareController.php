@@ -224,7 +224,7 @@ final class PublicShareController extends Controller
         }
 
         $appTitle = $isHu ? 'Mozaik' : 'Mosaic';
-        $downloadLabel = $isHu ? '⬇ Letöltés' : '⬇ Download';
+        $downloadTitle = $isHu ? 'Letöltés' : 'Download';
 
         $html = '<!DOCTYPE html>'
             . '<html lang="' . $lang . '"><head>'
@@ -257,7 +257,7 @@ final class PublicShareController extends Controller
             . '<div id="mosaic-pub-meta" class="mosaic-lb-meta"></div>'
             . '</div>'
             . '<div class="mosaic-lb-actions">'
-            . '<a id="mosaic-pub-download" class="mosaic-btn mosaic-btn-share" href="' . self::h($downloadUrl) . '" download="' . self::h($name) . '">' . $downloadLabel . '</a>'
+            . '<a id="mosaic-pub-download" class="mosaic-btn mosaic-btn-icon mosaic-btn-share" href="' . self::h($downloadUrl) . '" download="' . self::h($name) . '" title="' . self::h($downloadTitle) . '" aria-label="' . self::h($downloadTitle) . '">⬇</a>'
             . '</div>'
             . '</header>'
             . '<main id="mosaic-pub-stage" class="mosaic-pub-stage"></main>'

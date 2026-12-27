@@ -36,22 +36,22 @@
 
 .mosaic-lb-top {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 10px 16px;
+    gap: 8px;
+    padding: 6px 12px;
     background: rgba(18, 21, 28, 0.96);
     border-bottom: 1px solid #262b36;
 }
 
 .mosaic-lb-info {
     min-width: 0;
-    flex: 1 1 200px;
+    flex: 1 1 auto;
 }
 
 .mosaic-lb-name {
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -59,7 +59,7 @@
 }
 
 .mosaic-lb-meta {
-    font-size: 12px;
+    font-size: 11px;
     color: #9ba4b5;
     white-space: nowrap;
     overflow: hidden;
@@ -69,7 +69,7 @@
 .mosaic-lb-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
 }
 
@@ -108,6 +108,22 @@
 .mosaic-btn-close {
     font-size: 16px;
     padding: 6px 12px;
+}
+
+.mosaic-btn-icon {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+    font-size: 16px;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.mosaic-btn-icon.is-flagged {
+    background: #b56c10;
+    border-color: #d98722;
+    color: #fff;
 }
 
 .mosaic-btn-small {
@@ -541,33 +557,30 @@
 
 @media (max-width: 720px) {
     .mosaic-lb-top {
-        padding: 8px 10px;
+        flex-wrap: nowrap;
+        padding: 6px 8px;
         gap: 6px;
     }
     .mosaic-lb-info {
-        flex: 1 1 100%;
+        flex: 1 1 auto;
+        min-width: 0;
     }
     .mosaic-lb-name {
-        font-size: 14px;
+        font-size: 13px;
     }
     .mosaic-lb-meta {
-        font-size: 11px;
+        font-size: 10.5px;
     }
     .mosaic-lb-actions {
-        width: 100%;
-        justify-content: space-between;
-        gap: 6px;
+        width: auto;
+        gap: 5px;
+        flex-shrink: 0;
     }
-    .mosaic-lb-actions .mosaic-btn {
-        min-height: 38px;
-        padding: 6px 10px;
-        font-size: 12px;
-        flex: 1 1 auto;
-        justify-content: center;
-    }
-    .mosaic-lb-actions .mosaic-btn-close {
+    .mosaic-lb-actions .mosaic-btn-icon {
+        width: 34px;
+        height: 34px;
+        padding: 0;
         flex: 0 0 auto;
-        min-width: 40px;
     }
     .mosaic-lb-sharebar {
         padding: 6px 10px;

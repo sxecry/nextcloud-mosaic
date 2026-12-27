@@ -46,14 +46,10 @@ $isHu = $lang === 'hu';
                 <div id="mosaic-lb-meta" class="mosaic-lb-meta"></div>
             </div>
             <div class="mosaic-lb-actions">
-                <button type="button" id="mosaic-lb-hide" class="mosaic-btn" title="<?php p($isHu ? 'Homályosítás / elrejtés kapcsolása' : 'Toggle blur / hide'); ?>">
-                    <?php p($isHu ? '👁 Elrejtés' : '👁 Hide'); ?>
-                </button>
-                <button type="button" id="mosaic-lb-share" class="mosaic-btn mosaic-btn-share" title="<?php p($isHu ? 'Publikus link létrehozása és másolása (S)' : 'Create and copy public link (S)'); ?>">
-                    <?php p($isHu ? '🔗 Publikus megosztás' : '🔗 Public share'); ?>
-                </button>
-                <a id="mosaic-lb-download" class="mosaic-btn" download title="<?php p($isHu ? 'Letöltés' : 'Download'); ?>"><?php p($isHu ? '⬇ Letöltés' : '⬇ Download'); ?></a>
-                <button type="button" id="mosaic-lb-close" class="mosaic-btn mosaic-btn-close" title="<?php p($isHu ? 'Bezárás (Esc)' : 'Close (Esc)'); ?>">✕</button>
+                <button type="button" id="mosaic-lb-hide" class="mosaic-btn mosaic-btn-icon" title="<?php p($isHu ? 'Homályosítás / elrejtés' : 'Blur / hide'); ?>" aria-label="<?php p($isHu ? 'Homályosítás / elrejtés' : 'Blur / hide'); ?>">👁</button>
+                <button type="button" id="mosaic-lb-share" class="mosaic-btn mosaic-btn-icon mosaic-btn-share" title="<?php p($isHu ? 'Publikus megosztás (S)' : 'Public share (S)'); ?>" aria-label="<?php p($isHu ? 'Publikus megosztás (S)' : 'Public share (S)'); ?>">🔗</button>
+                <a id="mosaic-lb-download" class="mosaic-btn mosaic-btn-icon" download title="<?php p($isHu ? 'Letöltés' : 'Download'); ?>" aria-label="<?php p($isHu ? 'Letöltés' : 'Download'); ?>">⬇</a>
+                <button type="button" id="mosaic-lb-close" class="mosaic-btn mosaic-btn-icon mosaic-btn-close" title="<?php p($isHu ? 'Bezárás (Esc)' : 'Close (Esc)'); ?>" aria-label="<?php p($isHu ? 'Bezárás (Esc)' : 'Close (Esc)'); ?>">✕</button>
             </div>
         </div>
 

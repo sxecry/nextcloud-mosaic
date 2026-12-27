@@ -24,13 +24,16 @@
     const IS_HU = detectIsHu();
     const LOCALE = IS_HU ? 'hu-HU' : 'en-US';
     const T = IS_HU ? {
-        btnCopyLink: '🔗 Link másolása',
-        btnPublicShare: '🔗 Publikus megosztás',
+        btnCopyLink: '🔗',
+        btnPublicShare: '🔗',
+        shareTitleCopy: 'Publikus link másolása',
+        shareTitleCreate: 'Publikus megosztás (S)',
         publicLinkLabel: 'Publikus link:',
         copy: 'Másolás',
         open: 'Megnyitás',
         removeShare: 'Megosztás törlése',
-        download: '⬇ Letöltés',
+        download: '⬇',
+        downloadTitle: 'Letöltés',
         closeTitle: 'Bezárás (Esc)',
         prev: 'Előző',
         next: 'Következő',
@@ -42,13 +45,16 @@
         original: 'Eredeti',
         vaapiSwitched: 'Hardveres VA-API streamre váltva',
     } : {
-        btnCopyLink: '🔗 Copy link',
-        btnPublicShare: '🔗 Public share',
+        btnCopyLink: '🔗',
+        btnPublicShare: '🔗',
+        shareTitleCopy: 'Copy public link',
+        shareTitleCreate: 'Public share (S)',
         publicLinkLabel: 'Public link:',
         copy: 'Copy',
         open: 'Open',
         removeShare: 'Remove share',
-        download: '⬇ Download',
+        download: '⬇',
+        downloadTitle: 'Download',
         closeTitle: 'Close (Esc)',
         prev: 'Previous',
         next: 'Next',
@@ -197,11 +203,15 @@
             d.shareUrl.value = item.shareUrl;
             d.openLink.href = item.shareUrl;
             d.shareBtn.textContent = T.btnCopyLink;
+            d.shareBtn.title = T.shareTitleCopy;
+            d.shareBtn.setAttribute('aria-label', T.shareTitleCopy);
         } else {
             d.shareBar.hidden = true;
             d.shareUrl.value = '';
             d.openLink.removeAttribute('href');
             d.shareBtn.textContent = T.btnPublicShare;
+            d.shareBtn.title = T.shareTitleCreate;
+            d.shareBtn.setAttribute('aria-label', T.shareTitleCreate);
         }
     }
 
@@ -925,9 +935,9 @@
             + '<div class="mosaic-lb-meta"></div>'
             + '</div>'
             + '<div class="mosaic-lb-actions">'
-            + `<button type="button" class="mosaic-btn mosaic-btn-share" data-act="share">${T.btnPublicShare}</button>`
-            + `<a class="mosaic-btn" data-act="download" download>${T.download}</a>`
-            + `<button type="button" class="mosaic-btn mosaic-btn-close" data-act="close" title="${T.closeTitle}">✕</button>`
+            + `<button type="button" class="mosaic-btn mosaic-btn-icon mosaic-btn-share" data-act="share" title="${T.shareTitleCreate}" aria-label="${T.shareTitleCreate}">${T.btnPublicShare}</button>`
+            + `<a class="mosaic-btn mosaic-btn-icon" data-act="download" download title="${T.downloadTitle}" aria-label="${T.downloadTitle}">${T.download}</a>`
+            + `<button type="button" class="mosaic-btn mosaic-btn-icon mosaic-btn-close" data-act="close" title="${T.closeTitle}" aria-label="${T.closeTitle}">✕</button>`
             + '</div>'
             + '</div>'
             + '<div class="mosaic-lb-sharebar" hidden>'

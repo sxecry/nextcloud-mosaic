@@ -115,24 +115,35 @@
     if (lb) document.body.appendChild(lb);
     if (toastEl) document.body.appendChild(toastEl);
 
-    const BATCH_SIZE = 72;
-    const EAGER_TILES = 48;
-    const PRELOAD_PX = 1400;
+    const PAGE_SIZE = 72;
     const LIST_TIMEOUT_MS = 20000;
     const PHOTO_CHUNK_SIZE = 8;
     const VIDEO_CHUNK_SIZE = 2;
     const MAX_CONCURRENT_CHUNKS = 6;
     const TILE_SIZE_KEY = 'mosaic_tile_size';
+    const SCROLL_STATE_KEY = 'mosaic_scroll_state_v1';
     const VOL_KEY = 'mosaic_video_volume';
     const MUTE_KEY = 'mosaic_video_muted';
+    const MIN_TILE = { s: 145, m: 215, l: 305 };
+    const GRID_GAP = 5;
+    const GRID_PAD_X = 10;
+    const GRID_PAD_TOP = 8;
+    const OVERSCAN_ROWS_ABOVE = 3;
+    const OVERSCAN_ROWS_BELOW = 4;
+
+    const toolbarEl = root.querySelector('.mosaic-toolbar');
 
     const state = {
-        items: [],
+        tileSizeKey: 'm',
+        itemByIndex: new Map(),
+        indexById: new Map(),
+        loadedPages: new Set(),
+        inflightPages: new Map(),
+        renderedTiles: new Map(),
         tileMap: new Map(),
-        offset: 0,
+        pageRetryAt: new Map(),
+        pageRetryCount: new Map(),
         total: 0,
-        hasMore: true,
-        loading: false,
         type: 'all',
         sort: 'newest',
         q: '',
@@ -145,10 +156,10 @@
         playerCtrl: null,
         requestGen: 0,
         abortCtrl: null,
-        retryAt: 0,
-        retryCount: 0,
         thumbQueue: [],
         activeThumbWorkers: 0,
+        restoringScroll: false,
+        layout: { cols: 1, tileSize: 215, rowPitch: 220, totalRows: 0, totalHeight: 0 },
     };
 
     let toastTimer = null;
@@ -293,7 +304,8 @@
             const copied = await copyToClipboard(data.url);
             showToast(copied ? T.shareCopied : `${T.sharedPrefix}${data.url}`);
 
-            if (state.lbIndex >= 0 && state.items[state.lbIndex] && state.items[state.lbIndex].id === item.id) {
+            const curItem = getActiveItem();
+            if (curItem && curItem.id === item.id) {
                 renderShareBar(item);
             }
             return data.url;
@@ -318,7 +330,8 @@
             }
             item.shareUrl = null;
             updateTileShareUI(item);
-            if (state.lbIndex >= 0 && state.items[state.lbIndex] && state.items[state.lbIndex].id === item.id) {
+            const curItem = getActiveItem();
+            if (curItem && curItem.id === item.id) {
                 renderShareBar(item);
             }
             showToast(T.shareRemoved);
@@ -358,8 +371,10 @@
 
     function findVisibleIndex(fromIndex, delta) {
         let i = fromIndex + delta;
-        while (i >= 0 && i < state.items.length) {
-            if (isItemVisible(state.items[i])) return i;
+        while (i >= 0 && i < state.total) {
+            const it = state.itemByIndex.get(i);
+            if (!it) return -1;
+            if (isItemVisible(it)) return i;
             i += delta;
         }
         return -1;
@@ -390,15 +405,18 @@
             updateTileHiddenUI(item);
             updateHiddenToggleUI();
 
-            if (state.lbIndex >= 0 && state.items[state.lbIndex] && state.items[state.lbIndex].id === item.id) {
-                if (item.hidden && !state.showHidden) {
+            const curItem = getActiveItem();
+            if (curItem && curItem.id === item.id) {
+                if (item.hidden && !state.showHidden && state.lbIndex >= 0) {
                     const nextIdx = findVisibleIndex(state.lbIndex, 1);
                     const prevIdx = findVisibleIndex(state.lbIndex, -1);
                     if (nextIdx >= 0) {
                         state.lbIndex = nextIdx;
+                        setUrlItem(state.itemByIndex.get(nextIdx).id, false);
                         renderLightbox();
                     } else if (prevIdx >= 0) {
                         state.lbIndex = prevIdx;
+                        setUrlItem(state.itemByIndex.get(prevIdx).id, false);
                         renderLightbox();
                     } else {
                         closeLightbox();
@@ -407,8 +425,8 @@
                     lbHideBtn.textContent = item.hidden ? T.unhideShort : T.hideShort;
                 }
             } else if (state.lbIndex >= 0) {
-                lbPrev.disabled = findVisibleIndex(state.lbIndex, -1) < 0;
-                lbNext.disabled = findVisibleIndex(state.lbIndex, 1) < 0 && !state.hasMore;
+                lbPrev.disabled = state.lbIndex <= 0;
+                lbNext.disabled = state.lbIndex >= state.total - 1;
             }
             showToast(item.hidden ? T.itemHidden : T.itemVisible);
         } catch (err) {
@@ -455,13 +473,11 @@
         img.decoding = 'async';
         if (item.thumbUrl) {
             img.addEventListener('load', () => {
-                delete img.dataset.src;
                 tile.classList.remove('loading');
                 img.classList.add('loaded');
             });
             img.addEventListener('error', () => {
                 // Not renderable by the daemon, daemon down or expired URL: ask Nextcloud once
-                delete img.dataset.src;
                 if (!img.dataset.fallback) {
                     img.dataset.fallback = '1';
                     img.src = corePreviewUrl(item);
@@ -470,13 +486,7 @@
                 tile.classList.remove('loading');
                 tile.classList.add('missing');
             });
-            if (index < EAGER_TILES || !thumbObserver) {
-                if (index < 24 && 'fetchPriority' in img) img.fetchPriority = 'high';
-                img.src = item.thumbUrl;
-            } else {
-                img.dataset.src = item.thumbUrl;
-                thumbObserver.observe(tile);
-            }
+            img.src = item.thumbUrl;
         }
         tile.appendChild(img);
 
@@ -644,14 +654,184 @@
         pumpThumbQueue();
     }
 
-    // Decides from the actual distance on every scroll. An observer only reports changes: if the end
-    // of the list is still in range after a page has arrived, it would never fire again.
-    function loadMoreIfNeeded() {
-        if (state.loading || !state.hasMore || Date.now() < state.retryAt) return;
-        const viewBottom = scrollRoot ? scrollRoot.getBoundingClientRect().bottom : window.innerHeight;
-        if (sentinel.getBoundingClientRect().top <= viewBottom + PRELOAD_PX) {
-            loadMore(false);
+    function getScrollTop() {
+        if (scrollRoot) return scrollRoot.scrollTop || 0;
+        return window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+    }
+
+    function setScrollTop(y) {
+        const target = Math.max(0, y || 0);
+        if (scrollRoot) {
+            scrollRoot.scrollTop = target;
+        } else {
+            window.scrollTo(0, target);
         }
+    }
+
+    function getViewportHeight() {
+        return scrollRoot ? (scrollRoot.clientHeight || window.innerHeight || 900) : (window.innerHeight || 900);
+    }
+
+    function getGridTopOffset() {
+        return toolbarEl ? toolbarEl.offsetHeight : 54;
+    }
+
+    function getAnchorFromScroll() {
+        const { cols, rowPitch } = state.layout;
+        if (cols < 1 || rowPitch < 1 || state.total <= 0) {
+            return { anchorIdx: 0, rowOffsetPx: 0 };
+        }
+        const relY = Math.max(0, getScrollTop() - getGridTopOffset());
+        const row = Math.max(0, Math.floor(relY / rowPitch));
+        const anchorIdx = Math.min(state.total - 1, row * cols);
+        const rowOffsetPx = Math.max(0, Math.round(relY - row * rowPitch));
+        return { anchorIdx, rowOffsetPx };
+    }
+
+    function readSavedScrollState() {
+        try {
+            const raw = sessionStorage.getItem(SCROLL_STATE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return null;
+            return {
+                type: typeof parsed.type === 'string' ? parsed.type : 'all',
+                sort: typeof parsed.sort === 'string' ? parsed.sort : 'newest',
+                q: typeof parsed.q === 'string' ? parsed.q : '',
+                anchorIdx: Math.max(0, parseInt(parsed.anchorIdx || '0', 10) || 0),
+                rowOffsetPx: Math.max(0, parseInt(parsed.rowOffsetPx || '0', 10) || 0),
+            };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    let saveScrollTimer = null;
+    function saveScrollState(immediate) {
+        if (state.restoringScroll) return;
+        const doSave = () => {
+            if (state.restoringScroll) return;
+            const { anchorIdx, rowOffsetPx } = getAnchorFromScroll();
+            try {
+                sessionStorage.setItem(SCROLL_STATE_KEY, JSON.stringify({
+                    type: state.type,
+                    sort: state.sort,
+                    q: state.q,
+                    anchorIdx,
+                    rowOffsetPx,
+                }));
+            } catch (_) {}
+        };
+        if (immediate) {
+            clearTimeout(saveScrollTimer);
+            doSave();
+        } else {
+            clearTimeout(saveScrollTimer);
+            saveScrollTimer = setTimeout(doSave, 150);
+        }
+    }
+
+    function computeLayout() {
+        const minW = MIN_TILE[state.tileSizeKey] || 215;
+        const containerW = Math.max(200, (grid.clientWidth || root.clientWidth || window.innerWidth || 1200) - GRID_PAD_X * 2);
+        const cols = Math.max(1, Math.floor((containerW + GRID_GAP) / (minW + GRID_GAP)));
+        const tileSize = Math.floor((containerW - GRID_GAP * (cols - 1)) / cols);
+        const rowPitch = tileSize + GRID_GAP;
+        const totalRows = state.total > 0 ? Math.ceil(state.total / cols) : 0;
+        const totalHeight = totalRows > 0 ? (GRID_PAD_TOP + totalRows * rowPitch + GRID_PAD_TOP) : 0;
+        state.layout = { cols, tileSize, rowPitch, totalRows, totalHeight };
+        grid.classList.add('virtual');
+        grid.style.height = `${totalHeight}px`;
+    }
+
+    function positionTile(el, idx) {
+        const { cols, tileSize, rowPitch } = state.layout;
+        const row = Math.floor(idx / cols);
+        const col = idx % cols;
+        const x = GRID_PAD_X + col * (tileSize + GRID_GAP);
+        const y = GRID_PAD_TOP + row * rowPitch;
+        el.style.width = `${tileSize}px`;
+        el.style.height = `${tileSize}px`;
+        el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    }
+
+    function ensurePagesForRange(startIdx, endIdx) {
+        if (state.total <= 0) return;
+        const firstPage = Math.max(0, Math.floor(startIdx / PAGE_SIZE));
+        const lastPage = Math.floor(endIdx / PAGE_SIZE);
+        for (let p = firstPage; p <= lastPage; p += 1) {
+            if (!state.loadedPages.has(p) && !state.inflightPages.has(p)) {
+                const retryAt = state.pageRetryAt.get(p) || 0;
+                if (Date.now() >= retryAt) {
+                    fetchPage(p, false);
+                }
+            }
+        }
+    }
+
+    function renderVirtualWindow() {
+        const { cols, rowPitch, totalRows } = state.layout;
+        if (totalRows === 0 || state.total === 0) {
+            state.renderedTiles.forEach((el) => el.remove());
+            state.renderedTiles.clear();
+            state.tileMap.clear();
+            return;
+        }
+
+        const vh = getViewportHeight();
+        const relTop = getScrollTop() - getGridTopOffset();
+        const firstVisRow = Math.max(0, Math.floor(relTop / rowPitch));
+        const lastVisRow = Math.min(totalRows - 1, Math.ceil((relTop + vh) / rowPitch));
+        const startRow = Math.max(0, firstVisRow - OVERSCAN_ROWS_ABOVE);
+        const endRow = Math.min(totalRows - 1, lastVisRow + OVERSCAN_ROWS_BELOW);
+        const startIdx = startRow * cols;
+        const endIdx = Math.min(state.total - 1, (endRow + 1) * cols - 1);
+
+        // Unmount tiles outside the active window
+        for (const [idx, el] of state.renderedTiles.entries()) {
+            if (idx < startIdx || idx > endIdx) {
+                const fid = parseInt(el.dataset.id || '0', 10);
+                if (fid > 0 && state.tileMap.get(fid) === el) {
+                    state.tileMap.delete(fid);
+                }
+                const img = el.querySelector('img');
+                if (img) img.removeAttribute('src');
+                el.remove();
+                state.renderedTiles.delete(idx);
+            }
+        }
+
+        const frag = document.createDocumentFragment();
+        for (let idx = startIdx; idx <= endIdx; idx += 1) {
+            const item = state.itemByIndex.get(idx);
+            const existing = state.renderedTiles.get(idx);
+            if (item) {
+                if (existing && existing.dataset.id === String(item.id)) {
+                    positionTile(existing, idx);
+                } else {
+                    if (existing) existing.remove();
+                    const tile = createTile(item, idx);
+                    positionTile(tile, idx);
+                    state.renderedTiles.set(idx, tile);
+                    state.tileMap.set(item.id, tile);
+                    frag.appendChild(tile);
+                }
+            } else if (existing) {
+                positionTile(existing, idx);
+            } else {
+                const ph = document.createElement('div');
+                ph.className = 'mosaic-tile loading mosaic-placeholder';
+                ph.dataset.index = String(idx);
+                positionTile(ph, idx);
+                state.renderedTiles.set(idx, ph);
+                frag.appendChild(ph);
+            }
+        }
+        if (frag.childNodes.length > 0) {
+            grid.appendChild(frag);
+        }
+
+        ensurePagesForRange(startIdx, endIdx);
     }
 
     let scrollCheckQueued = false;
@@ -660,104 +840,146 @@
         scrollCheckQueued = true;
         requestAnimationFrame(() => {
             scrollCheckQueued = false;
-            loadMoreIfNeeded();
+            renderVirtualWindow();
+            saveScrollState(false);
         });
     }
 
-    async function loadMore(reset) {
-        if (reset) {
-            if (state.abortCtrl) {
-                try { state.abortCtrl.abort(); } catch (_) {}
-            }
-            state.abortCtrl = new AbortController();
-            state.thumbQueue = [];
-            state.requestGen += 1;
-            state.items = [];
-            state.tileMap.clear();
-            state.offset = 0;
-            state.total = 0;
-            state.hasMore = true;
-            state.loading = false;
-            state.retryAt = 0;
-            state.retryCount = 0;
-            grid.innerHTML = '';
-            if (thumbObserver) thumbObserver.disconnect();
-        }
-        if (state.loading || !state.hasMore) return;
+    function fetchPage(page, needTotal) {
+        if (state.loadedPages.has(page)) return Promise.resolve();
+        if (state.inflightPages.has(page)) return state.inflightPages.get(page);
         if (!state.abortCtrl) state.abortCtrl = new AbortController();
 
         const gen = state.requestGen;
         const signal = state.abortCtrl.signal;
-        state.loading = true;
-        statusEl.textContent = T.loading;
+        const offset = page * PAGE_SIZE;
 
         const params = new URLSearchParams({
-            offset: String(state.offset),
-            limit: String(BATCH_SIZE),
+            offset: String(offset),
+            limit: String(PAGE_SIZE),
             type: state.type,
             sort: state.sort,
-            needTotal: state.offset === 0 ? '1' : '0',
+            needTotal: needTotal ? '1' : '0',
         });
         if (state.q) params.set('q', state.q);
 
-        try {
-            const resp = await fetch(`${apiBase}/api/list?${params.toString()}`, {
-                credentials: 'same-origin',
-                signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(LIST_TIMEOUT_MS)]) : signal,
-            });
-            if (gen !== state.requestGen) return;
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const data = await resp.json();
-            if (gen !== state.requestGen) return;
-            state.retryCount = 0;
+        const promise = (async () => {
+            try {
+                const resp = await fetch(`${apiBase}/api/list?${params.toString()}`, {
+                    credentials: 'same-origin',
+                    signal: AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(LIST_TIMEOUT_MS)]) : signal,
+                });
+                if (gen !== state.requestGen) return;
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const data = await resp.json();
+                if (gen !== state.requestGen) return;
 
-            if (typeof data.total === 'number') {
-                state.total = data.total;
-                countEl.textContent = `${state.total.toLocaleString(LOCALE)} ${T.files}`;
+                state.pageRetryCount.delete(page);
+                state.pageRetryAt.delete(page);
+                state.loadedPages.add(page);
+
+                if (typeof data.total === 'number') {
+                    state.total = data.total;
+                    countEl.textContent = `${state.total.toLocaleString(LOCALE)} ${T.files}`;
+                }
+                if (typeof data.hiddenCount === 'number') {
+                    state.hiddenCount = data.hiddenCount;
+                    updateHiddenToggleUI();
+                }
+
+                const newItems = Array.isArray(data.items) ? data.items : [];
+                newItems.forEach((item, i) => {
+                    const idx = offset + i;
+                    state.itemByIndex.set(idx, item);
+                    state.indexById.set(item.id, idx);
+                });
+
+                if (state.total === 0) {
+                    statusEl.textContent = T.noMatches;
+                } else {
+                    statusEl.textContent = '';
+                }
+
+                computeLayout();
+                renderVirtualWindow();
+                enqueueThumbs(newItems, gen, signal);
+            } catch (err) {
+                if (gen !== state.requestGen) return;
+                if (err && err.name === 'AbortError') return;
+                const count = state.pageRetryCount.get(page) || 0;
+                const delay = Math.min(30000, 1000 * 2 ** count);
+                state.pageRetryCount.set(page, count + 1);
+                state.pageRetryAt.set(page, Date.now() + delay);
+                if (state.total === 0) statusEl.textContent = `${T.loadError}${err.message}`;
+                setTimeout(() => {
+                    if (gen === state.requestGen) queueLoadCheck();
+                }, delay + 20);
+            } finally {
+                if (gen === state.requestGen) {
+                    state.inflightPages.delete(page);
+                }
             }
-            if (typeof data.hiddenCount === 'number') {
-                state.hiddenCount = data.hiddenCount;
-                updateHiddenToggleUI();
-            }
-            state.hasMore = Boolean(data.hasMore);
+        })();
 
-            const newItems = Array.isArray(data.items) ? data.items : [];
-            const frag = document.createDocumentFragment();
-            const startIndex = state.items.length;
+        state.inflightPages.set(page, promise);
+        return promise;
+    }
 
-            // Uploads during scrolling shift the offsets, the same item may come twice
-            newItems.filter((item) => !state.tileMap.has(item.id)).forEach((item, i) => {
-                state.items.push(item);
-                const tile = createTile(item, startIndex + i);
-                state.tileMap.set(item.id, tile);
-                frag.appendChild(tile);
-            });
-
-            grid.appendChild(frag);
-            state.offset += newItems.length;
-
-            if (state.items.length === 0) {
-                statusEl.textContent = T.noMatches;
-            } else if (!state.hasMore) {
-                statusEl.textContent = T.allShown(state.items.length.toLocaleString(LOCALE));
-            } else {
-                statusEl.textContent = '';
-            }
-
-            state.loading = false;
-            enqueueThumbs(newItems, gen, signal);
+    async function loadMore(reset, restoreAnchorIdx, restoreRowOffsetPx) {
+        if (!reset) {
             queueLoadCheck();
-        } catch (err) {
+            return;
+        }
+        if (state.abortCtrl) {
+            try { state.abortCtrl.abort(); } catch (_) {}
+        }
+        state.abortCtrl = new AbortController();
+        state.thumbQueue = [];
+        state.requestGen += 1;
+        state.itemByIndex.clear();
+        state.indexById.clear();
+        state.loadedPages.clear();
+        state.inflightPages.clear();
+        state.renderedTiles.clear();
+        state.tileMap.clear();
+        state.pageRetryAt.clear();
+        state.pageRetryCount.clear();
+        state.total = 0;
+        grid.innerHTML = '';
+        grid.style.height = '0px';
+        statusEl.textContent = T.loading;
+
+        const wantAnchor = Math.max(0, parseInt(restoreAnchorIdx || '0', 10) || 0);
+        const wantOffset = Math.max(0, parseInt(restoreRowOffsetPx || '0', 10) || 0);
+        const initialPage = Math.floor(wantAnchor / PAGE_SIZE);
+        const gen = state.requestGen;
+
+        state.restoringScroll = wantAnchor > 0 || wantOffset > 0;
+        try {
+            await fetchPage(initialPage, true);
             if (gen !== state.requestGen) return;
-            state.loading = false;
-            statusEl.textContent = `${T.loadError}${err.message}`;
-            // Network hiccup or restart: go on by itself after 1, 2, 4... at most 30 seconds
-            const delay = Math.min(30000, 1000 * 2 ** state.retryCount);
-            state.retryCount += 1;
-            state.retryAt = Date.now() + delay;
-            setTimeout(() => {
-                if (gen === state.requestGen) loadMoreIfNeeded();
-            }, delay + 20);
+
+            if (wantAnchor >= state.total && state.total > 0) {
+                const lastPage = Math.floor((state.total - 1) / PAGE_SIZE);
+                if (!state.loadedPages.has(lastPage)) {
+                    await fetchPage(lastPage, false);
+                    if (gen !== state.requestGen) return;
+                }
+            }
+
+            computeLayout();
+            if (wantAnchor > 0 || wantOffset > 0) {
+                const clampedAnchor = state.total > 0 ? Math.min(state.total - 1, wantAnchor) : 0;
+                const row = Math.floor(clampedAnchor / Math.max(1, state.layout.cols));
+                const y = getGridTopOffset() + row * state.layout.rowPitch + wantOffset;
+                setScrollTop(y);
+            } else {
+                setScrollTop(0);
+            }
+            renderVirtualWindow();
+        } finally {
+            state.restoringScroll = false;
+            saveScrollState(true);
         }
     }
 
@@ -776,8 +998,8 @@
     }
 
     function preloadNeighbor(idx) {
-        if (idx < 0 || idx >= state.items.length) return;
-        const item = state.items[idx];
+        if (idx < 0 || idx >= state.total) return;
+        const item = state.itemByIndex.get(idx);
         if (!item || item.isVideo) return;
         const pre = new Image();
         if ('fetchPriority' in pre) pre.fetchPriority = 'low';
@@ -1375,8 +1597,8 @@
         }
 
         if (state.lbIndex >= 0) {
-            lbPrev.disabled = findVisibleIndex(state.lbIndex, -1) < 0;
-            lbNext.disabled = findVisibleIndex(state.lbIndex, 1) < 0 && !state.hasMore;
+            lbPrev.disabled = state.lbIndex <= 0;
+            lbNext.disabled = state.lbIndex >= state.total - 1;
             // Neighbours must not compete with the picture on screen; images trigger this when shown
             if (item.isVideo) setTimeout(() => preloadAround(currentIndex), 800);
         } else {
@@ -1386,7 +1608,7 @@
     }
 
     function getActiveItem() {
-        return state.lbIndex >= 0 ? state.items[state.lbIndex] : state.standaloneItem;
+        return state.lbIndex >= 0 ? (state.itemByIndex.get(state.lbIndex) || null) : state.standaloneItem;
     }
 
     function parseUrlItemId(includeInitialData) {
@@ -1440,7 +1662,8 @@
     }
 
     function openLightbox(index) {
-        if (index < 0 || index >= state.items.length) return;
+        const item = state.itemByIndex.get(index);
+        if (!item) return;
         const wasClosed = lb.hidden;
         state.standaloneItem = null;
         state.standalonePrevId = null;
@@ -1448,15 +1671,15 @@
         state.lbIndex = index;
         lb.hidden = false;
         document.body.style.overflow = 'hidden';
-        setUrlItem(state.items[index].id, wasClosed);
+        setUrlItem(item.id, wasClosed);
         renderLightbox();
     }
 
     async function openByFileId(fileid, push) {
         const id = parseInt(fileid, 10) || 0;
         if (id <= 0) return;
-        const idx = state.items.findIndex((it) => it.id === id);
-        if (idx >= 0) {
+        const idx = state.indexById.get(id);
+        if (typeof idx === 'number' && state.itemByIndex.has(idx)) {
             openLightbox(idx);
             return;
         }
@@ -1503,16 +1726,27 @@
             if (nextId) await openByFileId(nextId, false);
             return;
         }
-        let target = findVisibleIndex(state.lbIndex, delta);
-        while (target < 0 && delta > 0 && state.hasMore && !state.loading) {
-            const prevLen = state.items.length;
-            await loadMore(false);
-            if (state.items.length === prevLen) break;
-            target = findVisibleIndex(prevLen - 1, 1);
+        let target = -1;
+        let i = state.lbIndex + delta;
+        while (i >= 0 && i < state.total) {
+            let cand = state.itemByIndex.get(i);
+            if (!cand) {
+                const p = Math.floor(i / PAGE_SIZE);
+                await fetchPage(p, false);
+                cand = state.itemByIndex.get(i);
+                if (!cand) break;
+            }
+            if (isItemVisible(cand)) {
+                target = i;
+                break;
+            }
+            i += delta;
         }
         if (target < 0) return;
+        const targetItem = state.itemByIndex.get(target);
+        if (!targetItem) return;
         state.lbIndex = target;
-        setUrlItem(state.items[target].id, false);
+        setUrlItem(targetItem.id, false);
         renderLightbox();
     }
 
@@ -1528,13 +1762,21 @@
 
     function applyTileSize(sz, persist) {
         const valid = (sz === 's' || sz === 'm' || sz === 'l') ? sz : 'm';
+        const anchor = state.total > 0 ? getAnchorFromScroll() : { anchorIdx: 0, rowOffsetPx: 0 };
+        state.tileSizeKey = valid;
         sizeBtns.forEach((b) => b.classList.toggle('active', b.dataset.size === valid));
         grid.classList.remove('size-s', 'size-m', 'size-l');
         grid.classList.add(`size-${valid}`);
         if (persist) {
             try { localStorage.setItem(TILE_SIZE_KEY, valid); } catch (_) {}
         }
-        queueLoadCheck();
+        if (state.total > 0) {
+            computeLayout();
+            const row = Math.floor(anchor.anchorIdx / Math.max(1, state.layout.cols));
+            setScrollTop(getGridTopOffset() + row * state.layout.rowPitch + anchor.rowOffsetPx);
+            renderVirtualWindow();
+            saveScrollState(true);
+        }
     }
 
     sizeBtns.forEach((btn) => {
@@ -1564,7 +1806,8 @@
     function resetHiddenOff() {
         state.showHidden = false;
         updateHiddenToggleUI();
-        if (state.lbIndex >= 0 && state.items[state.lbIndex] && state.items[state.lbIndex].hidden) {
+        const cur = getActiveItem();
+        if (cur && cur.hidden) {
             closeLightbox();
         }
     }
@@ -1671,9 +1914,22 @@
         }
     });
 
-    // Infinite scroll (scroll events do not bubble, capture sees them from any scroll container)
+    // Virtual scrolling listeners (scroll events do not bubble, capture sees them from any scroll container)
     document.addEventListener('scroll', queueLoadCheck, { passive: true, capture: true });
-    window.addEventListener('resize', queueLoadCheck, { passive: true });
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+            if (state.total <= 0) return;
+            const anchor = getAnchorFromScroll();
+            computeLayout();
+            const row = Math.floor(anchor.anchorIdx / Math.max(1, state.layout.cols));
+            setScrollTop(getGridTopOffset() + row * state.layout.rowPitch + anchor.rowOffsetPx);
+            renderVirtualWindow();
+        }, 80);
+    }, { passive: true });
+    window.addEventListener('beforeunload', () => saveScrollState(true));
+    window.addEventListener('pagehide', () => saveScrollState(true));
 
     function syncFromUrl() {
         const id = parseUrlItemId(false);
@@ -1689,9 +1945,27 @@
     window.addEventListener('hashchange', syncFromUrl);
     window.addEventListener('popstate', syncFromUrl);
 
-    // Immediate load on page open (and restore deep-linked ?item=<id> immediately in parallel)
+    if ('scrollRestoration' in history) {
+        try { history.scrollRestoration = 'manual'; } catch (_) {}
+    }
+
+    // Restore saved filter/sort/search and scroll anchor from sessionStorage (skips fetching earlier pages on F5!)
+    const saved = readSavedScrollState();
+    let initialAnchor = 0;
+    let initialOffsetPx = 0;
+    if (saved) {
+        state.type = (saved.type === 'image' || saved.type === 'video') ? saved.type : 'all';
+        state.sort = saved.sort === 'uploaded' ? 'uploaded' : 'newest';
+        state.q = saved.q || '';
+        filterBtns.forEach((b) => b.classList.toggle('active', (b.dataset.type || 'all') === state.type));
+        sortEl.value = state.sort;
+        searchEl.value = state.q;
+        initialAnchor = saved.anchorIdx;
+        initialOffsetPx = saved.rowOffsetPx;
+    }
+
     const initialItemId = parseUrlItemId(true);
-    loadMore(true);
+    loadMore(true, initialAnchor, initialOffsetPx);
     if (initialItemId > 0) {
         openByFileId(initialItemId, false);
     }

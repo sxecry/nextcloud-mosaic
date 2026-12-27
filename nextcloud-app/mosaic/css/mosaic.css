@@ -119,6 +119,22 @@ body:has(#mosaic-root) #content {
     padding: 8px 10px;
 }
 
+.mosaic-grid.virtual {
+    display: block;
+    position: relative;
+    padding: 0;
+}
+
+.mosaic-grid.virtual .mosaic-tile {
+    position: absolute;
+    top: 0;
+    left: 0;
+    aspect-ratio: auto;
+    content-visibility: visible;
+    contain-intrinsic-size: auto;
+    will-change: transform;
+}
+
 .mosaic-grid.size-s {
     grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
 }
